@@ -1,0 +1,9 @@
+---
+source: radaio/tests/json_shapes.rs
+expression: v
+---
+{
+  "ok": true,
+  "running": false,
+  "state_dir": "[state_dir]"
+}

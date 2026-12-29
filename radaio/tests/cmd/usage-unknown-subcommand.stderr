@@ -1,0 +1,5 @@
+error: unrecognized subcommand 'frobnicate'
+
+Usage: radaio [OPTIONS] <COMMAND>
+
+For more information, try '--help'.

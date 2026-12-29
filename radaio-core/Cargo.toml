@@ -1,0 +1,43 @@
+[package]
+name = "radaio-core"
+description = "Wire format and cryptography for Radaio endpoints: identities, certificates, grants, sealed envelopes"
+keywords = ["agents", "messaging", "hpke", "post-quantum", "protocol"]
+categories = ["cryptography", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+authors.workspace = true
+
+[lib]
+name = "radaio_core"
+
+[lints]
+workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+x-wing.workspace = true
+hkdf.workspace = true
+chacha20poly1305.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+hex.workspace = true
+anyhow.workspace = true

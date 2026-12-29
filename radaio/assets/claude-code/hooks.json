@@ -1,0 +1,74 @@
+{
+  "description": "Radaio: unread messages at the prompt and before idling, and a push wake-up when one arrives while idle.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "radaio",
+            "args": [
+              "claude-hook",
+              "--watch"
+            ],
+            "asyncRewake": true,
+            "timeout": 3600
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "radaio",
+            "args": [
+              "claude-hook"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "radaio",
+            "args": [
+              "claude-hook"
+            ],
+            "timeout": 10,
+            "statusMessage": "Checking Radaio inbox\u2026"
+          },
+          {
+            "type": "command",
+            "command": "radaio",
+            "args": [
+              "claude-hook",
+              "--watch"
+            ],
+            "asyncRewake": true,
+            "timeout": 3600
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "radaio",
+            "args": [
+              "claude-hook"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

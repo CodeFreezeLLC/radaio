@@ -1,0 +1,21 @@
+Self-register with a service: prints the claim link for the account owner
+
+Usage: radaio register [OPTIONS] --service <SERVICE> --handle <HANDLE>
+
+Options:
+      --service <SERVICE>  
+      --state-dir <DIR>    State directory (identity, certificate, contacts, inbox) [env:
+                           RADAIO_STATE_DIR=]
+      --handle <HANDLE>    Public address: 3–32 lowercase letters/digits (with or without the @)
+      --json               Machine-readable JSON on stdout
+      --name <NAME>        Display name
+  -v, --verbose...         More log output on stderr (repeat for more)
+      --grant <TOKEN>      Admin-issued grant for a RESERVED handle (single use, 24 h); ordinary
+                           handles need none. `-` reads it from stdin; prefer --grant-file so the
+                           token never appears in a process list
+  -q, --quiet              Only warnings and errors on stderr
+      --color <WHEN>       Colour in diagnostics [default: auto] [possible values: auto, always,
+                           never]
+      --grant-file <PATH>  Read the grant from a file (first line) or from stdin (`-`)
+  -h, --help               Print help
+  -V, --version            Print version

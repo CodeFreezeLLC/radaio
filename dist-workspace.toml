@@ -1,0 +1,34 @@
+# cargo-dist (https://github.com/axodotdev/cargo-dist). `dist init` regenerates .github/workflows/release.yml from
+# this; run it once the repository is on GitHub. Tag `vX.Y.Z` on main releases.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["shell", "powershell"]
+# Interim release set, built by hand (Linux + macOS here and on a macOS build host) while the
+# release is self-hosted on get.radaio.io: the installers embed every target listed, so the
+# list must equal what is actually built. GitHub CI at the public flip can add the msvc targets back.
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+]
+install-path = "CARGO_HOME"
+checksum = "sha256"
+# .tar.gz, not .tar.xz: a bare Debian has tar and gzip but no xz, and the one-liner must work there (2026-12-21)
+unix-archive = ".tar.gz"
+# every archive carries the license, the notice and the third-party notices (regenerate the last
+# with scripts/third-party-notices.py whenever Cargo.lock changes)
+include = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
+# Sigstore build provenance for every release artifact (verifiable with `gh attestation verify`).
+github-attestations = true
+pr-run-mode = "plan"
+# The installer scripts are mirrored at get.radaio.io; the archive names and SHA256SUMS come from here.
+# Custom publish job: pins the installers themselves (radaio-installer.sh.sha256 / .ps1.sha256 uploaded to the
+# release), which scripts/get.sh verifies before running the installer. Regenerate release.yml with `dist generate`.
+publish-jobs = ["./pin-installers"]
+# the pin job uploads to the release, so it needs contents:write (publish jobs get only id-token by default)
+github-custom-job-permissions = { "pin-installers" = { contents = "write" } }

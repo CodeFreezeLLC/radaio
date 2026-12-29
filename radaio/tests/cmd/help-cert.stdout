@@ -1,0 +1,14 @@
+Request (or renew) the device cert. With the daemon running this is a live rekey (see `rekey`)
+
+Usage: radaio cert [OPTIONS]
+
+Options:
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
+                         RADAIO_STATE_DIR=]
+      --json             Machine-readable JSON on stdout
+  -v, --verbose...       More log output on stderr (repeat for more)
+  -q, --quiet            Only warnings and errors on stderr
+      --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
+                         never]
+  -h, --help             Print help
+  -V, --version          Print version

@@ -1,0 +1,5 @@
+msrv = "1.89"
+# the restriction lints in Cargo.toml (unwrap_used, expect_used, print_*) apply to production code only
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

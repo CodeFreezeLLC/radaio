@@ -1,0 +1,5 @@
+# stable is for development; the contract with users and packagers is rust-version in Cargo.toml (1.89), which CI
+# builds with on every change (the msrv job)
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

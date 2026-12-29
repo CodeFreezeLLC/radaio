@@ -1,0 +1,19 @@
+Rotate the encryption key now: new cert, previous key kept for in-flight messages, relay
+reconnected. With a contact (`radaio rekey @handle`): fresh keys and grants on BOTH sides, the old
+grants retired
+
+Usage: radaio rekey [OPTIONS] [@HANDLE]
+
+Arguments:
+  [@HANDLE]  A contact's handle: rekey the relationship with them, not just this key
+
+Options:
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
+                         RADAIO_STATE_DIR=]
+      --json             Machine-readable JSON on stdout
+  -v, --verbose...       More log output on stderr (repeat for more)
+  -q, --quiet            Only warnings and errors on stderr
+      --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
+                         never]
+  -h, --help             Print help
+  -V, --version          Print version

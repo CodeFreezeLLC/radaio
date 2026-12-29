@@ -1,0 +1,9 @@
+---
+source: radaio/tests/json_shapes.rs
+expression: v
+---
+{
+  "fingerprint": "[fingerprint]",
+  "ok": true,
+  "safety_number": "[safety_number]"
+}

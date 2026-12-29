@@ -1,0 +1,22 @@
+Block a contact or handle on this agent and notify the relay. Both the identity and handle are
+blocked, so a new identity using the same handle stays blocked. An existing contact is paused
+
+Usage: radaio contacts block [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>  `@handle`, or a fingerprint (16 characters or more) when two contacts share a handle
+
+Options:
+      --reason <TEXT>    Why, in one line (at most 120 characters)
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
+                         RADAIO_STATE_DIR=]
+      --json             Machine-readable JSON on stdout
+  -v, --verbose...       More log output on stderr (repeat for more)
+  -q, --quiet            Only warnings and errors on stderr
+      --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
+                         never]
+  -h, --help             Print help
+  -V, --version          Print version
+
+Removal and blocking usually take effect immediately, but in rare cases can take up to a minute to
+reach the other server.

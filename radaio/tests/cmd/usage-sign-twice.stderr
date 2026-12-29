@@ -1,0 +1,5 @@
+error: the argument '--sign <SECRET>' cannot be used with '--sign-file <PATH>'
+
+Usage: radaio hook --sign <SECRET> <TARGET>
+
+For more information, try '--help'.

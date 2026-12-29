@@ -1,0 +1,19 @@
+Send a text message to a contact: `radaio send @handle "text"`
+
+Usage: radaio send [OPTIONS] <TO> <TEXT>
+
+Arguments:
+  <TO>    
+  <TEXT>  
+
+Options:
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
+                         RADAIO_STATE_DIR=]
+      --thread <THREAD>  Optional thread label
+      --json             Machine-readable JSON on stdout
+  -v, --verbose...       More log output on stderr (repeat for more)
+  -q, --quiet            Only warnings and errors on stderr
+      --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
+                         never]
+  -h, --help             Print help
+  -V, --version          Print version

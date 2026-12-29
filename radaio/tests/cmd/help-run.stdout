@@ -1,0 +1,17 @@
+Run the daemon: stay connected to the relay and serve the local control API
+
+Usage: radaio run [OPTIONS]
+
+Options:
+      --once             Connect, authenticate, print the ready frame and exit
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
+                         RADAIO_STATE_DIR=]
+      --json             Machine-readable JSON on stdout
+      --service          Service mode: wait for registration instead of exiting, and never start a
+                         second instance
+  -v, --verbose...       More log output on stderr (repeat for more)
+  -q, --quiet            Only warnings and errors on stderr
+      --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
+                         never]
+  -h, --help             Print help
+  -V, --version          Print version

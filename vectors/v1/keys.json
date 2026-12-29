@@ -1,0 +1,44 @@
+[
+  {
+    "ed_pub": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "fp": "2low5anaag3que3ap5x3xm5rfh7tm4qw7qpy4oxfhzrzo27voora",
+    "name": "alice",
+    "safety_number": "2low 5ana ag3q ue3a p5x3 xm5r fh7t m4qw 7qpy 4oxf hzrz o27v oora",
+    "seed_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+    "ed_pub": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+    "fp": "w6vnrp5v36ureend4py34gtfxtsqhj6eg2bx6d2iow5u2b3uimoa",
+    "name": "bob",
+    "safety_number": "w6vn rp5v 36ur eend 4py3 4gtf xtsq hj6e g2bx 6d2i ow5u 2b3u imoa",
+    "seed_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+  },
+  {
+    "ed_pub": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
+    "fp": "fg7pyy53mqzddrb2xexbvxhz77j35hg3rkzhpfnw4eptvu4vdjuq",
+    "name": "carol",
+    "safety_number": "fg7p yy53 mqzd drb2 xexb vxhz 77j3 5hg3 rkzh pfnw 4ept vu4v djuq",
+    "seed_hex": "0303030303030303030303030303030303030303030303030303030303030303"
+  },
+  {
+    "ed_pub": "Q6cucUQBdi32a2jCbfvfJoKq7J8kdOykYT5CSg-6_Tw",
+    "fp": "cj4dqdknostzk6tnu52432rbbjvoz7cssd6yrv3uijnbaqnmmyaq",
+    "name": "ca",
+    "safety_number": "cj4d qdkn ostz k6tn u524 32rb bjvo z7cs sd6y rv3u ijnb aqnm myaq",
+    "seed_hex": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+  },
+  {
+    "ed_pub": "IIKL9cW9ystoSGMzbCAvtVmdpIvlWWYVdCFwcFvsqfc",
+    "fp": "ycdspeybhwesyzdqa6uzviirae7vhwrkpq3jcqh4v5zwxb425fxa",
+    "name": "ctl",
+    "safety_number": "ycds peyb hwes yzdq a6uz viir ae7v hwrk pq3j cqh4 v5zw xb42 5fxa",
+    "seed_hex": "1414141414141414141414141414141414141414141414141414141414141414"
+  },
+  {
+    "ed_pub": "1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No",
+    "fp": "ib32yvfwh5exdwn6i6sos5owwudfrfjsinsu3k6iyshwkxn2uh6a",
+    "name": "daemon",
+    "safety_number": "ib32 yvfw h5ex dwn6 i6so s5ow wudf rfjs insu 3k6i yshw kxn2 uh6a",
+    "seed_hex": "1515151515151515151515151515151515151515151515151515151515151515"
+  }
+]

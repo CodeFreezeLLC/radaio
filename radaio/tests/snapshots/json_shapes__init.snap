@@ -1,0 +1,11 @@
+---
+source: radaio/tests/json_shapes.rs
+expression: v
+---
+{
+  "created": "[bool]",
+  "fingerprint": "[fingerprint]",
+  "ok": true,
+  "safety_number": "[safety_number]",
+  "state_dir": "[state_dir]"
+}

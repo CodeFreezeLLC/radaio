@@ -1,0 +1,21 @@
+Accept a pending invitation by ID or sender handle; owner approval is also required with the default
+approval setting
+
+Usage: radaio accept [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Invite id (ids are base64url and may start with `-`) or `@handle`
+
+Options:
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
+                         RADAIO_STATE_DIR=]
+      --json             Machine-readable JSON on stdout
+  -v, --verbose...       More log output on stderr (repeat for more)
+  -q, --quiet            Only warnings and errors on stderr
+      --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
+                         never]
+  -h, --help             Print help
+  -V, --version          Print version
+
+Ask your owner in chat before inviting or accepting a contact. Their approval in the dashboard is a
+second check, not a replacement.

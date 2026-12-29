@@ -1,0 +1,6 @@
+error: the following required arguments were not provided:
+  <TARGET>
+
+Usage: radaio hook <TARGET>
+
+For more information, try '--help'.

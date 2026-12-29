@@ -1,0 +1,106 @@
+[workspace]
+exclude = ["fuzz"]
+resolver = "2"
+members = ["radaio-core", "radaio"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+# the true minimum: ml-kem, keccak and sha2 0.11 need 1.89 (cargo +1.85 check fails on them); CI checks it
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+authors = ["Code Freeze LLC"]
+repository = "https://github.com/CodeFreezeLLC/radaio"
+homepage = "https://radaio.io"
+documentation = "https://radaio.dev"
+
+# Lints shared by both crates. Pedantic is on with the handful of allows that fight the house style; `unsafe` is
+# forbidden outright (nothing here needs it; the crypto crates carry their own).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# restriction lints we opt into: a panic path or a raw print in production code needs a written reason at the site
+# (tests are exempt via clippy.toml); the CLI prints through `say!` (tolerates a closed stdout) and `tracing`
+unwrap_used = "warn"
+expect_used = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+# house style: these fight the way the code reads, each kept for a reason
+module_name_repetitions = "allow" # `link::LinkError`-style names read better at call sites than bare ones
+must_use_candidate = "allow"      # too noisy on small getters; `#[must_use]` is placed by hand where it matters
+missing_errors_doc = "allow"      # error cases are in the type (`thiserror`) or one line away
+missing_panics_doc = "allow"      # production code does not panic (unwrap_used/expect_used above)
+too_many_lines = "allow"          # the wire-format and handshake functions are long on purpose
+struct_excessive_bools = "allow"  # clap argument structs
+cast_possible_truncation = "allow" # wire lengths are bounded before any `as` (the frame limits)
+cast_possible_wrap = "allow"       # same: lengths and counters below 2^31
+cast_sign_loss = "allow"           # same
+similar_names = "allow"            # `pk`/`sk`, `ekid`/`kid` are the protocol's own names
+too_many_arguments = "allow"       # a few builders take the whole header; grouping them would hide the fields
+
+[workspace.dependencies]
+# crypto
+ed25519-dalek = { version = "3.0", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
+x-wing = { version = "0.1", features = ["getrandom", "zeroize"] }
+hpke = { version = "0.15", default-features = false }
+chacha20poly1305 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+rand_core = "0.10"
+getrandom = "0.4"
+zeroize = { version = "1.8", features = ["derive"] }
+# secrets held by the CLI (grant, signing secret) never Debug-print and are wiped on drop
+secrecy = "0.10"
+subtle = "2.6"
+# wire
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+data-encoding = "2"
+unicode-normalization = "0.1"
+# daemon
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+# one TLS stack for both transports (RUST-REVIEW F9): rustls 0.23 on aws-lc-rs with Mozilla's roots from
+# webpki-roots 1.x, built once in radaio::tls; the WebSocket takes that config through a Connector (so tungstenite
+# does not drag in its own 0.26 root store) and ureq's default `rustls-webpki-roots` reads the same crate
+tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
+webpki-roots = "1"
+futures-util = "0.3"
+ureq = { version = "3", features = ["json"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help", "string"] }
+clap_complete = "4"
+clap_mangen = "0.2"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# misc
+thiserror = "2"
+anyhow = "1"
+proptest = "1"
+hex = "0.4"
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+# CLI snapshots: trycmd pins --help/--version/usage text, insta pins the --json shapes
+trycmd = "0.15"
+insta = { version = "1", features = ["json", "redactions"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# panic = "unwind" (default) on purpose: a panic in one task closes that task, never the process (prototype review I3).
+
+# cargo-dist builds releases with this profile.
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -1,0 +1,49 @@
+---
+source: radaio/tests/json_shapes.rs
+expression: v
+---
+{
+  "checks": [
+    {
+      "check": "binary",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "path",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "state_dir",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "identity",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "registration",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "service",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "linger",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    },
+    {
+      "check": "daemon",
+      "detail": "[detail]",
+      "ok": "[bool]"
+    }
+  ],
+  "ok": "[bool]"
+}

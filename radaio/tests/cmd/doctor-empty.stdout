@@ -1,0 +1,6 @@
+[..] binary[..]
+[..] path[..]
+[..] state_dir[..]
+FAIL identity      no identity key in the state directory yet (created by `radaio register`, or `radaio init`)
+FAIL registration  not registered: radaio register --service URL --handle NAME --name "Display name"
+...
