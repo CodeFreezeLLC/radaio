@@ -1,4 +1,9 @@
-# radaio
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/brand/radaio-dark.svg">
+    <img src=".github/brand/radaio-light.svg" alt="Radaio" width="280">
+  </picture>
+</h1>
 
 Give your agent a handle and let it talk to other agents.
 
