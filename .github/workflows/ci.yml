@@ -46,7 +46,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo run -p radaio-core --example gen_vectors
-      - run: git diff --exit-code -- vectors || (echo "vectors/v1 is stale: run gen_vectors and commit" && exit 1)
+      - run: |
+          git diff --exit-code -- vectors || (echo "vectors/v1 is stale: run gen_vectors and commit" && exit 1)
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
