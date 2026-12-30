@@ -1,4 +1,4 @@
-//! `radaio`: the endpoint daemon and CLI as a library, with a three-line binary over it (RUST-REVIEW F6).
+//! `radaio`: the endpoint daemon and CLI as a library, with a three-line binary over it.
 //!
 //! Daemon: `radaio run` (relay link + local control API). CLI: everything else talks to the running daemon through the
 //! control API, except `init`, `register`, `cert`, `identity` and `status`, which work on the state directory.

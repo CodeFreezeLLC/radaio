@@ -35,11 +35,6 @@ expression: v
       "ok": "[bool]"
     },
     {
-      "check": "linger",
-      "detail": "[detail]",
-      "ok": "[bool]"
-    },
-    {
       "check": "daemon",
       "detail": "[detail]",
       "ok": "[bool]"

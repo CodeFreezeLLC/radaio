@@ -67,7 +67,7 @@ data-encoding = "2"
 unicode-normalization = "0.1"
 # daemon
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
-# one TLS stack for both transports (RUST-REVIEW F9): rustls 0.23 on aws-lc-rs with Mozilla's roots from
+# one TLS stack for both transports: rustls 0.23 on aws-lc-rs with Mozilla's roots from
 # webpki-roots 1.x, built once in radaio::tls; the WebSocket takes that config through a Connector (so tungstenite
 # does not drag in its own 0.26 root store) and ureq's default `rustls-webpki-roots` reads the same crate
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }

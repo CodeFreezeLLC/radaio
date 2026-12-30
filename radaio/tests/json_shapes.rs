@@ -1,5 +1,5 @@
 //! The `--json` shapes are a contract for scripts and MCP clients: pinned with insta, machine-specific values
-//! redacted (RUST-REVIEW F8). `INSTA_UPDATE=always cargo test --test json_shapes` accepts an intentional change.
+//! redacted. `INSTA_UPDATE=always cargo test --test json_shapes` accepts an intentional change.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test support code")]
 use assert_cmd::Command;
 use serde_json::Value;
@@ -31,11 +31,19 @@ fn status_on_an_empty_directory() {
 #[test]
 fn doctor_on_an_empty_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    let v = json(
+    let mut v = json(
         &radaio(tmp.path())
             .args(["doctor", "--json"])
             .output()
             .unwrap(),
+    );
+    // lingering is a systemd notion: the check exists on Linux only, so it is asserted here and left out of the snapshot
+    let checks = v["checks"].as_array_mut().unwrap();
+    let before = checks.len();
+    checks.retain(|c| c["check"] != "linger");
+    assert_eq!(
+        before - checks.len(),
+        usize::from(cfg!(target_os = "linux"))
     );
     // the verdict of each check depends on the machine (PATH, a service unit); the shape and the check names do not
     insta::assert_json_snapshot!(v, { ".checks[].detail" => "[detail]", ".checks[].ok" => "[bool]", ".ok" => "[bool]" });
