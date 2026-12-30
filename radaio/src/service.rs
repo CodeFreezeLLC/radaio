@@ -834,6 +834,7 @@ mod tests {
         assert_eq!(state_dir_of_unit(""), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unit_text_quotes_exec_and_environment() {
         let t = unit_text(
@@ -848,6 +849,34 @@ mod tests {
         assert!(
             t.contains(r#"Environment="RADAIO_STATE_DIR=/tmp/ra dio %%h \"q\"\\x""#),
             "{t}"
+        );
+    }
+
+    // launchd reads a plist: the path is XML character data, so spaces, `%` and backslashes are literal and only
+    // `& < > "` are escaped; one `<string>` per argument keeps a path with spaces as one argument
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plist_text_escapes_exec_and_environment() {
+        let t = unit_text(
+            Path::new("/opt/ra dio/radaio"),
+            Path::new(r#"/tmp/ra dio %h "q"\x <&>"#),
+        )
+        .unwrap();
+        assert!(
+            t.contains("<array><string>/opt/ra dio/radaio</string><string>run</string><string>--service</string></array>"),
+            "{t}"
+        );
+        assert!(
+            t.contains(r#"<key>RADAIO_STATE_DIR</key><string>/tmp/ra dio %h &quot;q&quot;\x &lt;&amp;&gt;</string>"#),
+            "{t}"
+        );
+        assert!(
+            t.contains(r#"<key>StandardOutPath</key><string>/tmp/ra dio %h &quot;q&quot;\x &lt;&amp;&gt;/service.log</string>"#),
+            "{t}"
+        );
+        assert!(
+            unit_text(Path::new("/opt/radaio"), Path::new("/tmp/a\u{7}b")).is_err(),
+            "control characters refused"
         );
     }
 

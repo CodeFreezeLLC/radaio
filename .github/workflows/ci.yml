@@ -1,5 +1,6 @@
-# CI for the endpoint: format, lints, tests on three operating systems and on the minimum supported Rust,
-# dependency licenses and advisories. Assumes this directory is the repository root.
+# CI for the endpoint: format, lints, tests on Linux and macOS and on the minimum supported Rust, the committed
+# test vectors, dependency licenses and advisories. Assumes this directory is the repository root. There is no
+# Windows build yet (README).
 name: ci
 on:
   push:
@@ -27,16 +28,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
         rust: [stable]
         include:
           - os: ubuntu-latest
-            rust: "1.85" # rust-version in Cargo.toml
+            rust: "1.89" # rust-version in Cargo.toml: the MSRV job
+    # rust-toolchain.toml pins stable for development; the MSRV job must build with 1.89, so the toolchain is
+    # named in the environment, which overrides the file
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "${{ matrix.rust }}" }
       - uses: Swatinem/rust-cache@v2
+      - run: rustc --version && cargo --version
       - run: cargo test --workspace
   vectors:
     name: vectors are current
@@ -45,9 +51,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # the committed vectors must open with the current code (the vectors test), and regenerating must change
+      # nothing deterministic; envelope.json carries X-Wing encapsulations, which are randomized by design, so it
+      # differs on every run and is excluded from the diff (the vectors test is what verifies it)
+      - run: cargo test -p radaio-core --test vectors
       - run: cargo run -p radaio-core --example gen_vectors
       - run: |
-          git diff --exit-code -- vectors || (echo "vectors/v1 is stale: run gen_vectors and commit" && exit 1)
+          git diff --exit-code -- vectors ':(exclude)vectors/v1/envelope.json' || (echo "vectors/v1 is stale: run gen_vectors and commit" && exit 1)
   deny:
     name: cargo deny
     runs-on: ubuntu-latest

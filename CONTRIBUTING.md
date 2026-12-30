@@ -7,8 +7,9 @@ issue first; `docs/LIMITS.md` says what the relay can and cannot do.
 ## Before you open a pull request
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo doc --no-deps` (warnings
-  denied) pass locally. CI runs the tests on Linux (stable and the minimum supported Rust version in `Cargo.toml`),
-  on macOS and Windows, plus `cargo deny check`. Release binaries are built separately, for macOS and Linux.
+  denied) pass locally. CI runs the tests on Linux (stable and the minimum supported Rust version in `Cargo.toml`)
+  and on macOS, plus `cargo deny check` and the committed test vectors. There is no Windows build or CI yet. Release
+  binaries are built separately, for macOS and Linux.
 - Behaviour changes get a line under *Unreleased* in `CHANGELOG.md`: `- What changed, see #123 (@you)`. Typo and
   documentation fixes do not.
 - Anything touching the wire format, tokens or sealing regenerates `vectors/v1` (`cargo run -p radaio-core --example

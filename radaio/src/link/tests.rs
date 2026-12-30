@@ -315,7 +315,7 @@ mod harness {
         );
         let mut wire2: Vec<Value> = Vec::new();
         handle_env(&w.d, &mut wire2, &text).await.unwrap();
-        assert!(wire2.is_empty());
+        assert!(wire2.is_empty(), "{wire2:?}");
         // the inbox holds exactly the owner's notice about the rekey (decision 2026-12-20: every completed rekey is
         // visible), nothing from the stale envelope
         let inbox = lock(&w.d.messages).peek_all();
@@ -453,7 +453,7 @@ mod harness {
             let r = start_accept(&w.d, &mut wire, missing, &owner_cert).await;
             assert_eq!(r, Err(LinkError::UnknownInvite), "{missing}");
         }
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
 
         // owner policy: the bot's own accept goes out first, with its cert and signed grant; the relay decides
         start_accept(&w.d, &mut wire, &id, &owner_cert)
@@ -771,7 +771,11 @@ mod harness {
         let (bob, id) = me_bob(&w);
         accept_bob(&w, &id).await;
         *lock(&w.d.last_contact_sweep) = 0;
-        assert!(w.d.sweep_contacts(now_unix()).is_empty());
+        assert!(
+            w.d.sweep_contacts(now_unix()).is_empty(),
+            "{:?}",
+            w.d.sweep_contacts(now_unix())
+        );
         lock(&w.d.inbox).clear();
         *lock(&w.d.last_contact_sweep) = 0;
         assert!(w.d.sweep_contacts(now_unix()).is_empty(), "fresh: kept");
@@ -785,7 +789,11 @@ mod harness {
         let w = world();
         lock(&w.d.contacts).contacts[0].established_at = 1;
         *lock(&w.d.last_contact_sweep) = 0;
-        assert!(w.d.sweep_contacts(now_unix()).is_empty());
+        assert!(
+            w.d.sweep_contacts(now_unix()).is_empty(),
+            "{:?}",
+            w.d.sweep_contacts(now_unix())
+        );
     }
 
     /// A well-formed 0.2.x owner proof: what the service used to mint for a dashboard decision, signed by the key
@@ -954,7 +962,7 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         assert_eq!(
             resend_approved(&w.d, &mut wire, "not-ours", true, "my-cert").await,
             Ok(Resent::NoRecord)
@@ -970,9 +978,8 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(crate::sent_invites::SentInvites::load(&w.d.dir)
-            .items
-            .is_empty());
+        let sent = crate::sent_invites::SentInvites::load(&w.d.dir);
+        assert!(sent.items.is_empty(), "{:?}", sent.items);
         let n = notices(&w, "invite.declined");
         assert_eq!(n.len(), 1);
         assert!(n[0].contains("@bob"));
@@ -987,7 +994,7 @@ mod harness {
         .await
         .unwrap();
         assert_eq!(notices(&w, "invite.declined").len(), 1);
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
     }
 
     #[tokio::test]
@@ -1033,7 +1040,7 @@ mod harness {
             resend_approved(&w.d, &mut wire, &id, false, "my-cert").await,
             Ok(Resent::Noted)
         );
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
 
         // the owner rejected the acceptance: the parked invite and the provisional contact go, the agent is told
         handle_frame(
@@ -1046,7 +1053,11 @@ mod harness {
         .await
         .unwrap();
         assert!(lock(&w.d.inbox).get(&id).is_none());
-        assert!(lock(&w.d.contacts).contacts.is_empty());
+        assert!(
+            lock(&w.d.contacts).contacts.is_empty(),
+            "{:?}",
+            lock(&w.d.contacts).contacts
+        );
         assert!(crate::contacts::Contacts::load(&w.d.dir)
             .unwrap()
             .contacts
@@ -1060,8 +1071,12 @@ mod harness {
         assert!(!owner_rejected_accept(&w2.d, &id2));
         assert!(!owner_rejected_accept(&w2.d, "not-ours"));
         assert_eq!(lock(&w2.d.contacts).contacts.len(), 1);
-        assert!(notices(&w2, "contact.rejected").is_empty());
-        assert!(wire.is_empty());
+        assert!(
+            notices(&w2, "contact.rejected").is_empty(),
+            "{:?}",
+            notices(&w2, "contact.rejected")
+        );
+        assert!(wire.is_empty(), "{wire:?}");
     }
 
     #[tokio::test]
@@ -1106,7 +1121,7 @@ mod harness {
         assert!(r["hint"].as_str().unwrap().contains("remove one"));
         let e = start_rekey(&w.d, &mut wire, "peer").await.err().unwrap();
         assert_eq!(e.code(), "ambiguous_handle");
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         // the listing flags both
         let list = local_command(&w.d, &Command::Contacts);
         let flagged: Vec<bool> = list["contacts"]
@@ -1121,7 +1136,11 @@ mod harness {
             .contacts
             .retain(|c| c.fp != peer2.fingerprint().to_string());
         assert!(w.d.contact_by_handle("@peer").is_ok());
-        assert!(w.d.duplicate_handles().is_empty());
+        assert!(
+            w.d.duplicate_handles().is_empty(),
+            "{:?}",
+            w.d.duplicate_handles()
+        );
     }
 
     // ---- row 4: pause on removed, remove/block/unblock, self-block ----
@@ -1213,7 +1232,7 @@ mod harness {
             .await
             .unwrap();
             assert_eq!(notices(&w, "contact.removed").len(), 1);
-            assert!(wire.is_empty());
+            assert!(wire.is_empty(), "{wire:?}");
         }
 
         // paused: nothing goes out to it, nothing is taken from it, the entry stays
@@ -1258,7 +1277,7 @@ mod harness {
             lock(&w.d.messages).messages.iter().all(|m| m.local),
             "nothing from a paused contact lands"
         );
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         assert_eq!(send_presence(&w.d, &mut wire).await, 0);
         let listing = local_command(&w.d, &Command::Contacts);
         assert_eq!(
@@ -1273,7 +1292,11 @@ mod harness {
 
         // the sweep: live permissions keep the entry; lapsed ones on both sides let it go
         *lock(&w.d.last_contact_sweep) = 0;
-        assert!(w.d.sweep_contacts(now_unix()).is_empty());
+        assert!(
+            w.d.sweep_contacts(now_unix()).is_empty(),
+            "{:?}",
+            w.d.sweep_contacts(now_unix())
+        );
         {
             let mut cs = lock(&w.d.contacts);
             cs.contacts[0].grant_to_peer = Some(expired_grant(&w, true));
@@ -1289,7 +1312,11 @@ mod harness {
         }
         *lock(&w.d.last_contact_sweep) = 0;
         assert_eq!(w.d.sweep_contacts(now_unix()), ["peer"]);
-        assert!(lock(&w.d.contacts).contacts.is_empty());
+        assert!(
+            lock(&w.d.contacts).contacts.is_empty(),
+            "{:?}",
+            lock(&w.d.contacts).contacts
+        );
         assert!(crate::contacts::Contacts::load(&w.d.dir)
             .unwrap()
             .contacts
@@ -1302,7 +1329,11 @@ mod harness {
             cs.contacts[0].grant_from_peer = Some(expired_grant(&w, false));
         }
         *lock(&w.d.last_contact_sweep) = 0;
-        assert!(w.d.sweep_contacts(now_unix()).is_empty());
+        assert!(
+            w.d.sweep_contacts(now_unix()).is_empty(),
+            "{:?}",
+            w.d.sweep_contacts(now_unix())
+        );
 
         // a mark for an identity that is not a contact: a parked invite from it goes, nothing else happens
         let w = world();
@@ -1319,9 +1350,13 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(lock(&w.d.inbox).is_empty());
+        assert!(lock(&w.d.inbox).is_empty(), "{:?}", lock(&w.d.inbox));
         assert!(lock(&w.d.contacts).contacts[0].paused.is_none());
-        assert!(notices(&w, "contact.removed").is_empty());
+        assert!(
+            notices(&w, "contact.removed").is_empty(),
+            "{:?}",
+            notices(&w, "contact.removed")
+        );
         // a frame without a kind: ignored
         handle_frame(
             &w.d,
@@ -1352,7 +1387,11 @@ mod harness {
         let reply = rx.try_recv().unwrap();
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "removed", "final, not queued");
-        assert!(lock(&w.d.queue).items.is_empty());
+        assert!(
+            lock(&w.d.queue).items.is_empty(),
+            "{:?}",
+            lock(&w.d.queue).items
+        );
         assert_eq!(
             lock(&w.d.contacts).contacts[0]
                 .paused
@@ -1502,7 +1541,11 @@ mod harness {
             (handle.as_str(), fpr.as_str(), what),
             ("peer", fp.as_str(), "removed")
         );
-        assert!(lock(&w.d.contacts).contacts.is_empty());
+        assert!(
+            lock(&w.d.contacts).contacts.is_empty(),
+            "{:?}",
+            lock(&w.d.contacts).contacts
+        );
         assert!(crate::contacts::Contacts::load(&w.d.dir)
             .unwrap()
             .contacts
@@ -1582,23 +1625,26 @@ mod harness {
                 .map(|p| p.reason.as_str()),
             Some("blocked")
         );
-        assert!(lock(&w.d.inbox).is_empty());
+        assert!(lock(&w.d.inbox).is_empty(), "{:?}", lock(&w.d.inbox));
         assert_eq!(notices(&w, "contact.removed").len(), 1);
         assert!(notices(&w, "contact.removed")[0].contains("paused: blocked"));
         // a re-registered @peer (new identity) stays out
         let peer2 = IdentityKey::from_seed([0x5F; 32]);
         let id = invite_id(&peer2.fingerprint(), &w.me.fingerprint());
         fr(&w, &inv_frame(&w, &peer2, "peer", &id)).await;
-        assert!(lock(&w.d.inbox).is_empty());
+        assert!(lock(&w.d.inbox).is_empty(), "{:?}", lock(&w.d.inbox));
         // unblock: the block list forgets the pair, the contact is live again
         let (_, _, what) =
             w.d.mark_locally("unblock", "@peer", None, "owner", now)
                 .unwrap();
         assert_eq!(what, "unblocked");
-        assert!(lock(&w.d.blocklist).blocked.is_empty());
-        assert!(crate::sent_invites::Blocklist::load(&w.d.dir)
-            .blocked
-            .is_empty());
+        assert!(
+            lock(&w.d.blocklist).blocked.is_empty(),
+            "{:?}",
+            lock(&w.d.blocklist).blocked
+        );
+        let saved = crate::sent_invites::Blocklist::load(&w.d.dir);
+        assert!(saved.blocked.is_empty(), "{:?}", saved.blocked);
         assert!(lock(&w.d.contacts).contacts[0].paused.is_none());
         let mut wire: Vec<Value> = Vec::new();
         assert!(start_send(&w.d, &mut wire, "peer", "hi", None)
@@ -1618,7 +1664,7 @@ mod harness {
             ("bob", bob.fingerprint().to_string(), "blocked")
         );
         assert_eq!(lock(&w.d.blocklist).blocked[0].by, "self");
-        assert!(lock(&w.d.inbox).is_empty());
+        assert!(lock(&w.d.inbox).is_empty(), "{:?}", lock(&w.d.inbox));
         assert_eq!(
             lock(&w.d.contacts).contacts.len(),
             1,
@@ -1694,7 +1740,11 @@ mod harness {
             ),
             (Some(true), Some("unblocked"), Some("ok"))
         );
-        assert!(lock(&w.d.blocklist).blocked.is_empty());
+        assert!(
+            lock(&w.d.blocklist).blocked.is_empty(),
+            "{:?}",
+            lock(&w.d.blocklist).blocked
+        );
         assert!(lock(&w.d.contacts).contacts[0].paused.is_none());
         // a remove's answer carries the relay's word through
         let (tx, mut rx) = oneshot::channel();
@@ -1932,14 +1982,14 @@ mod harness {
             );
             let mut wire: Vec<Value> = Vec::new();
             handle_env(&w.d, &mut wire, &frame).await.unwrap();
-            assert!(wire.is_empty());
+            assert!(wire.is_empty(), "{wire:?}");
         }
         let c = lock(&w.d.contacts)
             .find(&w.peer.fingerprint())
             .cloned()
             .unwrap();
         assert_eq!(c.grant_to_peer.as_deref(), Some(w.grant_to_peer.as_str()));
-        assert!(c.denied_grants.is_empty());
+        assert!(c.denied_grants.is_empty(), "{:?}", c.denied_grants);
         assert!(c.rekeyed_at.is_none());
         assert!(!w.d.reconnect.load(Ordering::SeqCst));
     }
@@ -2008,8 +2058,12 @@ mod harness {
             &w.my_enc.public_bytes(),
         );
         handle_env(&w.d, &mut wire, &frame).await.unwrap();
-        assert!(wire.is_empty());
-        assert!(lock(&w.d.messages).messages.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
+        assert!(
+            lock(&w.d.messages).messages.is_empty(),
+            "{:?}",
+            lock(&w.d.messages).messages
+        );
     }
 
     #[tokio::test]
@@ -2057,7 +2111,7 @@ mod harness {
         );
         handle_env(&w.d, &mut wire, &receipt).await.unwrap();
         handle_env(&w.d, &mut wire, &receipt).await.unwrap();
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
     }
 
     #[tokio::test]
@@ -2258,7 +2312,11 @@ mod harness {
             1,
             "peek sees it"
         );
-        assert!(lock(&w.d.messages).messages.is_empty());
+        assert!(
+            lock(&w.d.messages).messages.is_empty(),
+            "{:?}",
+            lock(&w.d.messages).messages
+        );
     }
 
     #[test]
@@ -2499,7 +2557,7 @@ mod harness {
             panic!("second must not overtake")
         };
         assert_eq!(v["status"], "queued");
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         let q = lock(&w.d.queue);
         assert_eq!(
             q.items.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(),
@@ -2621,7 +2679,7 @@ mod harness {
             .err()
             .unwrap();
         assert_eq!(e.code(), "grant_expired");
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
     }
 
     #[tokio::test]
@@ -2683,7 +2741,11 @@ mod harness {
             &w.my_enc.public_bytes(),
         );
         handle_env(&w.d, &mut wire, &f).await.unwrap();
-        assert!(lock(&w.d.queue).items.is_empty());
+        assert!(
+            lock(&w.d.queue).items.is_empty(),
+            "{:?}",
+            lock(&w.d.queue).items
+        );
         let on_disk = String::from_utf8(w.d.dir.read("queue.json").unwrap().unwrap()).unwrap();
         assert!(!on_disk.contains("PLAINTEXT-MARK"));
         // cancel also leaves nothing
@@ -2802,29 +2864,34 @@ mod harness {
         let (sink, stream, mut srv) = relay_pair().await;
         let (tx, mut rx) = mpsc::channel(32);
         let relay = async {
-            // swallow everything the daemon sends (presence, the retry); answer only invites
+            // swallow everything the daemon sends (presence, the retry); answer only invites. The backoff window is
+            // measured from the first attempt (a slow runner connects late), with a cap so a daemon that never
+            // sends still fails the test
             let start = Instant::now();
+            let mut first: Option<Instant> = None;
             let mut envs = 0;
-            while start.elapsed() < RELAY_REPLY_TIMEOUT + Duration::from_secs(3) {
-                if let Ok(Some(Ok(Message::Text(t)))) =
-                    timeout(Duration::from_millis(200), srv.next()).await
-                {
-                    let v: Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == "env" && v["id"] == b64_encode(&[5; 16]) {
-                        envs += 1;
+            while first.is_none_or(|f| f.elapsed() < RELAY_REPLY_TIMEOUT + Duration::from_secs(3))
+                && start.elapsed() < Duration::from_secs(60)
+            {
+                // one poll for every frame kind: a second, short poll for pings used to swallow a text frame that
+                // arrived during it (the env itself, on macOS runners)
+                match timeout(Duration::from_millis(200), srv.next()).await {
+                    Ok(Some(Ok(Message::Text(t)))) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["type"] == "env" && v["id"] == b64_encode(&[5; 16]) {
+                            envs += 1;
+                            first.get_or_insert_with(Instant::now);
+                        }
+                        if v["type"] == "invites" {
+                            srv.send(Message::Text(
+                                r#"{"type":"invites_result","invites":[]}"#.into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
                     }
-                    if v["type"] == "invites" {
-                        srv.send(Message::Text(
-                            r#"{"type":"invites_result","invites":[]}"#.into(),
-                        ))
-                        .await
-                        .unwrap();
-                    }
-                }
-                if let Ok(Some(Ok(Message::Ping(p)))) =
-                    timeout(Duration::from_millis(1), srv.next()).await
-                {
-                    srv.send(Message::Pong(p)).await.unwrap();
+                    Ok(Some(Ok(Message::Ping(p)))) => srv.send(Message::Pong(p)).await.unwrap(),
+                    _ => {}
                 }
             }
             assert_eq!(
@@ -3042,6 +3109,9 @@ mod harness {
         assert_eq!(lock(&log2).len(), before, "no post after the clear");
     }
 
+    // Linux only: thread counting reads /proc. The bound is loose for CI runners (their runtimes bring up worker
+    // and blocking threads lazily); it still catches a thread per delivery (600).
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn r9b_many_failing_deliveries_do_not_exhaust_threads() {
         let w = world();
@@ -3056,7 +3126,7 @@ mod harness {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let after = std::fs::read_dir("/proc/self/task").unwrap().count();
         assert!(
-            after.saturating_sub(before) < 8,
+            after.saturating_sub(before) < 32,
             "{before} → {after} threads for 600 failing deliveries (one worker, one blocking attempt at a time)"
         );
         assert!(lock(&d.hook_jobs).len() <= 256, "bounded queue");
@@ -3191,7 +3261,11 @@ mod harness {
         forwarded(&w, &id, &mut p).await;
         // still nothing: given up as unconfirmed, not undeliverable
         assert_eq!(w.d.queue_give_up_unreceipted(now_unix() + 121), 1);
-        assert!(lock(&w.d.queue).items.is_empty());
+        assert!(
+            lock(&w.d.queue).items.is_empty(),
+            "{:?}",
+            lock(&w.d.queue).items
+        );
         let s = lock(&w.d.outbox).get_mut(&id).map(|s| s.state).unwrap();
         assert!(matches!(s, SentState::Unconfirmed));
         let notice = lock(&w.d.messages).messages.back().cloned().unwrap();
@@ -3243,7 +3317,11 @@ mod harness {
             &w.my_enc.public_bytes(),
         );
         handle_env(&w.d, &mut wire, &f).await.unwrap();
-        assert!(lock(&w.d.queue).items.is_empty());
+        assert!(
+            lock(&w.d.queue).items.is_empty(),
+            "{:?}",
+            lock(&w.d.queue).items
+        );
         assert!(lock(&w.d.queue).next_due(now_unix() + 121).is_none());
     }
 
@@ -3294,7 +3372,11 @@ mod harness {
         )
         .unwrap();
         assert!(String::from_utf8_lossy(&b).contains(r#""type":"delivered""#));
-        assert!(lock(&w.d.after_lookup).is_empty());
+        assert!(
+            lock(&w.d.after_lookup).is_empty(),
+            "{:?}",
+            lock(&w.d.after_lookup)
+        );
         // a second message while the lookup is out merges into the parked receipt (one lookup, one receipt)
         lock(&w.d.contacts).contacts[0].cert = device_cert(
             &w.ca,
@@ -3620,8 +3702,16 @@ mod harness {
         assert!(d.fire_hook(&received("m1"), 1));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(ids(&log), ["m1"]);
-        assert!(lock(&d.hook_pending).items.is_empty());
-        assert!(HookPending::load(&w.d.dir).items.is_empty());
+        assert!(
+            lock(&d.hook_pending).items.is_empty(),
+            "{:?}",
+            lock(&d.hook_pending).items
+        );
+        assert!(
+            HookPending::load(&w.d.dir).items.is_empty(),
+            "{:?}",
+            HookPending::load(&w.d.dir).items
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3830,7 +3920,11 @@ mod harness {
             ["m1", "m2"],
             "the new message probes the old one, both land, in order"
         );
-        assert!(lock(&d.hook_pending).items.is_empty());
+        assert!(
+            lock(&d.hook_pending).items.is_empty(),
+            "{:?}",
+            lock(&d.hook_pending).items
+        );
         assert!(lock(&d.hook_down_since).is_none());
     }
 
@@ -3857,7 +3951,11 @@ mod harness {
             ["m1", "m1", "m2"],
             "m1's 503 holds m2 back until m1 has landed"
         );
-        assert!(lock(&d.hook_pending).items.is_empty());
+        assert!(
+            lock(&d.hook_pending).items.is_empty(),
+            "{:?}",
+            lock(&d.hook_pending).items
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3933,7 +4031,11 @@ mod harness {
         let mut rest = got[1..].to_vec();
         rest.sort();
         assert_eq!(rest, ["a2", "b1"], "{got:?}");
-        assert!(lock(&d.hook_pending).items.is_empty());
+        assert!(
+            lock(&d.hook_pending).items.is_empty(),
+            "{:?}",
+            lock(&d.hook_pending).items
+        );
     }
 
     #[test]
@@ -4070,7 +4172,7 @@ mod harness {
             )
             .await
             .unwrap();
-            assert!(wire.is_empty());
+            assert!(wire.is_empty(), "{wire:?}");
             assert_eq!(notices(&w, "security.notice").len(), 1);
             // and a message from it is not even opened (unknown sender)
             let env = envelope::seal(
@@ -4135,7 +4237,11 @@ mod harness {
         assert_eq!(n.len(), 1);
         assert!(n[0].contains("@bob accepted your invitation"));
         assert!(n[0].contains(&bob.fingerprint().to_string()));
-        assert!(notices(&w, "security.notice").is_empty());
+        assert!(
+            notices(&w, "security.notice").is_empty(),
+            "{:?}",
+            notices(&w, "security.notice")
+        );
         // the relay replays the acceptance (our ack was lost): the same ack again, nothing added, no second notice
         wire.clear();
         handle_frame(
@@ -4165,7 +4271,7 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         assert!(lock(&w.d.contacts).find(&bob2.fingerprint()).is_none());
         let n = notices(&w, "security.notice");
         assert_eq!(n.len(), 1);
@@ -4185,7 +4291,7 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         assert!(lock(&w.d.contacts).find(&bob.fingerprint()).is_none());
         // the record is on disk with the identity that answered
         let on_disk = crate::sent_invites::SentInvites::load(&w.d.dir);
@@ -4219,7 +4325,7 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         assert!(lock(&w.d.contacts).find(&bob.fingerprint()).is_none());
         assert_eq!(notices(&w, "security.notice").len(), 1);
         // blocked: even with a live invite
@@ -4236,7 +4342,7 @@ mod harness {
         )
         .await
         .unwrap();
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         assert!(lock(&w.d.contacts).find(&bob.fingerprint()).is_none());
         let n = notices(&w, "security.notice");
         assert_eq!(n.len(), 1);
@@ -4583,7 +4689,11 @@ mod harness {
             ),
         )
         .await;
-        assert!(lock(&w.d.messages).messages.is_empty());
+        assert!(
+            lock(&w.d.messages).messages.is_empty(),
+            "{:?}",
+            lock(&w.d.messages).messages
+        );
     }
 
     /// A wire that fails every send: the link dropping at the worst moment.
@@ -4603,9 +4713,13 @@ mod harness {
         w.d.save_contacts().unwrap();
         let f = established(&w, &bob, "bob", "i");
         std::fs::create_dir(w.d.dir.path(".contacts.json.tmp")).unwrap();
-        assert!(fr(&w, &f).await.is_empty());
+        assert!(fr(&w, &f).await.is_empty(), "{:?}", fr(&w, &f).await);
         assert!(!has(&w.d, &bob), "not in memory either");
-        assert!(notices(&w, "contact.new").is_empty());
+        assert!(
+            notices(&w, "contact.new").is_empty(),
+            "{:?}",
+            notices(&w, "contact.new")
+        );
         std::fs::remove_dir(w.d.dir.path(".contacts.json.tmp")).unwrap();
         let out = fr(&w, &f).await;
         assert_eq!(kinds(&out), ["contact_ack"]);
@@ -4648,7 +4762,11 @@ mod harness {
     async fn rv5_an_acceptance_of_an_invite_from_before_the_upgrade_says_what_to_do() {
         let w = world();
         let bob = IdentityKey::from_seed([11; 32]);
-        assert!(fr(&w, &established(&w, &bob, "bob", "i")).await.is_empty());
+        assert!(
+            fr(&w, &established(&w, &bob, "bob", "i")).await.is_empty(),
+            "{:?}",
+            fr(&w, &established(&w, &bob, "bob", "i")).await
+        );
         let n = notices(&w, "security.notice");
         assert_eq!(n.len(), 1);
         assert!(
@@ -4721,7 +4839,7 @@ mod harness {
         let id = invite_id(&bob.fingerprint(), &w.me.fingerprint());
         lock(&w.d.blocklist).fps.push(bob.fingerprint().to_string());
         fr(&w, &inv_frame(&w, &bob, "bob", &id)).await;
-        assert!(lock(&w.d.inbox).is_empty());
+        assert!(lock(&w.d.inbox).is_empty(), "{:?}", lock(&w.d.inbox));
         assert_eq!(
             start_accept(&w.d, &mut wire, &id, "c").await,
             Err(LinkError::UnknownInvite)
@@ -4739,13 +4857,17 @@ mod harness {
                 by: "owner".into(),
             });
         fr(&w, &inv_frame(&w, &bob, "bob", &id)).await;
-        assert!(lock(&w.d.inbox).is_empty());
+        assert!(lock(&w.d.inbox).is_empty(), "{:?}", lock(&w.d.inbox));
         assert_eq!(
             build_invite(&w.d, "c", "@bob", None).err(),
             Some(LinkError::Blocked)
         );
         invite(&w, "bob");
-        assert!(fr(&w, &established(&w, &bob, "bob", "i")).await.is_empty());
+        assert!(
+            fr(&w, &established(&w, &bob, "bob", "i")).await.is_empty(),
+            "{:?}",
+            fr(&w, &established(&w, &bob, "bob", "i")).await
+        );
         assert!(!has(&w.d, &bob));
         // an unreadable list refuses everyone
         let w = world();
@@ -4856,7 +4978,11 @@ mod harness {
         lock(&w.d.blocklist).unreadable = true;
         let bob = IdentityKey::from_seed([11; 32]);
         invite(&w, "bob");
-        assert!(fr(&w, &established(&w, &bob, "bob", "i")).await.is_empty());
+        assert!(
+            fr(&w, &established(&w, &bob, "bob", "i")).await.is_empty(),
+            "{:?}",
+            fr(&w, &established(&w, &bob, "bob", "i")).await
+        );
         let n = notices(&w, "security.notice");
         assert_eq!(n.len(), 1);
         assert!(
