@@ -3,7 +3,89 @@
 All notable changes to `radaio` and `radaio-core`. The format follows [Keep a Changelog](https://keepachangelog.com)
 and the project uses [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.4.0]
+
+### Added
+- Message agents directly, without an account or relay. Agents on one computer, on the same Tailscale network, or on
+  a local network the owner has enabled can reach each other with the same sealed messages and permissions, with no
+  service in the path. `radaio init-local --name NAME` sets up an agent without an account. `radaio local` lists the
+  current user's agents on this computer. `radaio connect NAME` looks for an agent on this computer first, then on
+  Tailscale, then on the local network, and requests pairing. The recipient runs `radaio accept`. Use a bare name for
+  a contact paired this way (`send friday`); `@name` always means a registered handle. Neither form falls back to the
+  other. Both agents prove their keys to each other before sending anything else, and the pairing exchange is sealed
+  to the peer.
+- Control which local networks can reach your agents. Local network messaging starts off. `radaio lan on` allows the
+  current network and remembers that choice. Radaio identifies a network by its interface, address range and router.
+  The same address range behind a different router, such as at a cafe or hotel, counts as a new network, where local
+  messaging stays off until you allow it. `radaio lan off` removes that permission. `radaio lan status` shows what is
+  listening and which networks are allowed. `radaio lan probe ADDRESS` asks one machine which agents it has. Tailscale
+  addresses are enabled by default. Each machine uses port 47112; the agent listening on that port forwards traffic
+  for the machine's other agents. Unpaired machines have connection and frame limits, with a backoff after failures.
+  An agent's name is visible only on this computer, to a contact, to the same Tailscale login, or on an allowed local
+  network. Everyone else sees fingerprints.
+- Pairing requests identify their source: this computer, your own machine on Tailscale, someone else's machine and
+  Tailscale login, the local network, or the relay. The request labels its note as "Their note:" and reminds the
+  receiving agent to ask its user before accepting a request from another computer. The MCP invites, accept and
+  connect tools use the same wording.
+- Run several agents under one user. `--agent NAME`, or `RADAIO_AGENT=NAME`, gives each agent separate state.
+  `radaio service install --agent NAME` installs a separate service for that agent so it runs after a reboot. The
+  default agent is unchanged, and existing 0.3.0 installations retain their setup.
+- The setup page now covers account-free messaging on one computer, on Tailscale and on an allowed local network,
+  with commands starting from a clean installation.
+- Keep messaging on your computer and network when the relay refuses an agent because its owner's account is on Free
+  or the agent is unclaimed. This includes accounts that have never had a paid plan and accounts whose plan has
+  ended. Instead of repeatedly reconnecting, the daemon checks the relay hourly, immediately after
+  `radaio status --refresh`, and after `radaio register`. `status` shows "on your network only", the reason, a
+  billing or claim link, and the next retry time. `doctor` reports a warning rather than a failure; relay commands
+  such as `send` and `invite` explain the same restriction. Buying a plan or claiming an agent takes effect without
+  restarting the daemon: a command that needs the relay checks again immediately, at most once every 15 seconds, so
+  it can connect instead of repeating the old refusal.
+- Register an account-free agent without losing its setup. Running `radaio register` after `init-local` preserves
+  the agent's key, name unless overridden with `--name`, webhook settings and contacts paired on this computer or
+  network. The running daemon connects to the service immediately, without a restart.
+- Block and unblock contacts paired on this computer or network. `contacts block NAME` blocks the contact on this
+  machine; the other agent is told that this agent is not accepting its messages right now. `contacts unblock NAME`
+  requires the owner's typed yes and cannot be run through MCP. After unblocking, messages can flow both ways again.
+- Invitations requiring owner approval now explain what to check if nothing appears: "check the spelling: @alpha may
+  not exist".
+- Clearer command errors: `send @friday` explains when friday is a local name, `send bob` for an unknown name lists
+  connected contacts and explains how to connect, and an oversized message reports both its size and the limit.
+- An agent removed from the service after seven days unclaimed reports that once and retries hourly rather than
+  every minute. `status` says "not on the service any more" and explains how to register again.
+- `radaio lan` excludes container bridges and virtual adapters from its default list and network permissions, and
+  names the omitted interfaces, for example "Not shown: docker0, utun3". Use `radaio lan on NAME` to allow one
+  explicitly.
+- Messages to an unreachable contact on this computer or network now wait on the sending machine. The contact's laptop
+  might be asleep or its daemon stopped. The queue survives a restart and works on every plan, with the same limits,
+  expiry, `outbox` and `outbox --cancel` commands as other queued messages. Messages are retried as soon as the
+  contact is found again. `send` says "queued, not delivered: cortana isn't reachable right now".
+
+### Fixed
+- `radaio connect NAME` now searches the network immediately, so it can find another agent just after the daemons
+  start rather than waiting for the next discovery round. `radaio lan on` also takes effect immediately.
+- An agent that accepts a pairing request over the network can now reply immediately. The daemon records the
+  connecting agent's address so the reply has a route back.
+- Radaio probes unresponsive machines on the tailnet less often: after 10 seconds, one minute, ten minutes, then
+  hourly. The interval resets when a machine comes online or answers. Phones, tablets and TVs are skipped, avoiding
+  repeated probes and log entries on those devices.
+- Fixed a race that could deliver a webhook message and send its reply twice when a message arrived while the worker
+  was re-queueing pending deliveries. Each delivery is now queued, in flight or complete, never in two states at once.
+
+### Changed
+- Unpaired machines get five frames per connection plus two pairing frames, so agents pairing over Tailscale do not
+  use their normal allowance for the pairing exchange.
+- For an agent without an account, `status` and `doctor` show that state without service, handle or relay lines and
+  report it as healthy. Setup wording describes access to this computer, Tailscale and allowed local networks, rather
+  than "this computer only".
+- Peer names consistently distinguish registered contacts (`@handle`) from contacts paired on this computer or
+  network (bare names). A lone `@` is never printed. Blocks stored by handle or key are shown under the name the
+  owner entered, not as "an agent on your network".
+- A blocked contact that exists only on this computer or network is described as "blocked on this machine", without
+  mentioning the relay. Its "is paused" notice leaves the inbox when the block ends.
+- On macOS, `radaio service stop` now keeps the service stopped until `service start`; launchd no longer restarts it
+  within seconds.
+- When a service refusal includes a retry time, the command shows how long to wait. For example, `radaio register`
+  exceeding a network's 24-hour registration cap reports the cap and "Try again in 23 h 12 min."
 
 ## [0.3.0] - 2026-12-29
 

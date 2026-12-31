@@ -14,8 +14,13 @@ pub(crate) enum ApiError {
     /// `reason` is the service's `error` code, or `http_<status>` when it sent none. It is shown to a person or a
     /// model (`radaio register`, `radaio cert`), so it passes only as a code (`^[a-z0-9_]{1,32}$`); anything else
     /// reads `relay_error`.
-    #[error("service refused ({status}): {}", crate::errors::explain(&crate::untrusted::shown(crate::untrusted::Kind::RelayCode, reason), None))]
-    Refused { status: u16, reason: String },
+    #[error("service refused ({status}): {}{}", crate::errors::explain(&crate::untrusted::shown(crate::untrusted::Kind::RelayCode, reason), None), retry_words(*retry_after))]
+    Refused {
+        status: u16,
+        reason: String,
+        /// Seconds until the service will take the request again, when it said (a daily cap).
+        retry_after: Option<u64>,
+    },
     #[error("malformed response")]
     Malformed,
     #[error("proof of work exhausted")]
@@ -52,6 +57,9 @@ struct CertResponse {
 #[derive(Debug, Deserialize)]
 struct ErrorBody {
     error: String,
+    /// Seconds until a daily cap lets the request through again (a number; words are never read from a body).
+    #[serde(default)]
+    retry_after: Option<u64>,
 }
 
 pub(crate) struct Client {
@@ -85,9 +93,11 @@ impl Client {
             .call()
             .map_err(|e| transport(&e))?;
         if !resp.status().is_success() {
+            let (reason, retry_after) = error_reason(&mut resp);
             return Err(ApiError::Refused {
                 status: resp.status().as_u16(),
-                reason: error_reason(&mut resp),
+                reason,
+                retry_after,
             });
         }
         resp.body_mut()
@@ -109,6 +119,7 @@ impl Client {
             return Err(ApiError::Refused {
                 status: 0,
                 reason: "pow_difficulty".into(),
+                retry_after: None,
             });
         }
         Ok((nonce, ch.difficulty))
@@ -151,6 +162,7 @@ impl Client {
                 Err(ApiError::Refused {
                     status: 400,
                     ref reason,
+                    ..
                 }) if reason == "pow" && attempt < 2 => {
                     tracing::info!(event = "register", result = "pow_retry");
                 }
@@ -206,14 +218,19 @@ impl Client {
             req = req.header(*k, *v);
         }
         match req.send_json(body) {
-            Ok(mut resp) if !resp.status().is_success() => Err(ApiError::Refused {
-                status: resp.status().as_u16(),
-                reason: error_reason(&mut resp),
-            }),
+            Ok(mut resp) if !resp.status().is_success() => {
+                let (reason, retry_after) = error_reason(&mut resp);
+                Err(ApiError::Refused {
+                    status: resp.status().as_u16(),
+                    reason,
+                    retry_after,
+                })
+            }
             Ok(resp) => Ok(resp),
             Err(ureq::Error::StatusCode(code)) => Err(ApiError::Refused {
                 status: code,
                 reason: format!("http_{code}"),
+                retry_after: None,
             }),
             Err(e) => Err(transport(&e)),
         }
@@ -224,11 +241,27 @@ fn transport(e: &ureq::Error) -> ApiError {
     ApiError::Transport(e.to_string())
 }
 
-/// Read the `{"error": ...}` body of a refusal when the server sent one, as a code or `relay_error`.
-fn error_reason(resp: &mut ureq::http::Response<ureq::Body>) -> String {
+/// Read the `{"error": ...}` body of a refusal when the server sent one, as a code or `relay_error`, with the
+/// seconds until a daily cap lets the request through again when the body says (`retry_after`, a number only).
+fn error_reason(resp: &mut ureq::http::Response<ureq::Body>) -> (String, Option<u64>) {
     let status = resp.status().as_u16();
     resp.body_mut().read_json::<ErrorBody>().map_or_else(
-        |_| format!("http_{status}"),
-        |e| crate::untrusted::shown(crate::untrusted::Kind::RelayCode, &e.error),
+        |_| (format!("http_{status}"), None),
+        |e| {
+            (
+                crate::untrusted::shown(crate::untrusted::Kind::RelayCode, &e.error),
+                e.retry_after.filter(|s| *s > 0 && *s <= 7 * 86_400),
+            )
+        },
     )
+}
+
+/// " Try again in N min." for a refusal that said when, nothing otherwise.
+pub(crate) fn retry_words(retry_after: Option<u64>) -> String {
+    match retry_after {
+        Some(s) if s >= 3600 => format!(" Try again in {} h {} min.", s / 3600, (s % 3600) / 60),
+        Some(s) if s >= 120 => format!(" Try again in {} min.", s / 60),
+        Some(s) => format!(" Try again in {s} s."),
+        None => String::new(),
+    }
 }

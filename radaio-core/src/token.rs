@@ -62,6 +62,9 @@ pub enum TokenType {
     Invite,
     /// An owner decision (proof) from the control plane.
     OpProof,
+    /// A local certificate: an agent's own statement of its current encryption key, for same-computer and LAN
+    /// messaging where no service CA is involved. Never accepted where a `cert` is expected.
+    LocalCert,
 }
 
 impl TokenType {
@@ -69,6 +72,7 @@ impl TokenType {
     pub fn as_str(self) -> &'static str {
         match self {
             TokenType::Cert => "cert",
+            TokenType::LocalCert => "lcert",
             TokenType::Contact => "contact",
             TokenType::Invite => "invite",
             TokenType::OpProof => "opproof",
@@ -144,6 +148,10 @@ pub enum Scope {
     Send,
     /// Protocol frames only: receipts, renewals.
     Ctl,
+    /// Application messages over the local transport only (same computer, later LAN): a grant accepted on the
+    /// box without the owner's click in the dashboard. The relay refuses it; it becomes a relay grant only through
+    /// the ordinary owner approval, which issues a `send` grant.
+    Local,
 }
 
 /// Capabilities a recipient grants a sender. Closed set; the effective set is `token ∩ current local policy`.
@@ -493,6 +501,105 @@ pub fn verify_cert(
     Ok(finish(raw, c))
 }
 
+/// Local certificate claims: the agent's own statement of its current encryption key, signed with its identity
+/// key (`sub_key`, bound to `sub`), the same `ekb` binding as a CA cert. No handle, no account, no status: those
+/// are the service's to say. `name` is the display name the agent chose for itself; readers treat it as untrusted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalCertClaims {
+    /// Always `lcert`.
+    pub t: String,
+    /// Protocol version.
+    pub v: u64,
+    /// The agent's fingerprint.
+    pub sub: Fingerprint,
+    /// The agent's identity public key (must hash to `sub`).
+    pub sub_key: Bytes32,
+    /// The agent's current X-Wing encapsulation key.
+    pub ek: Bytes<{ crate::kem::EK_LEN }>,
+    /// `Ed25519(sub_key, EKB_DOMAIN ‖ 0x00 ‖ ek ‖ jti ‖ exp)`: the same binding a CA cert carries.
+    pub ekb: Bytes64,
+    /// Display name the agent chose; untrusted text, at most [`MAX_NAME_CHARS`].
+    pub name: String,
+    /// Issued at (unix seconds).
+    pub iat: u64,
+    /// Expires at (unix seconds).
+    pub exp: u64,
+    /// Random id, bound into `ekb`.
+    pub jti: Bytes16,
+}
+
+impl fmt::Debug for LocalCertClaims {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalCertClaims")
+            .field("sub", &self.sub)
+            .field("exp", &self.exp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Issue a local certificate for `ek` (the agent's current encryption key), valid `lifetime_s` from `now`.
+pub fn issue_local_cert(
+    key: &IdentityKey,
+    ek: &[u8; crate::kem::EK_LEN],
+    name: &str,
+    now: u64,
+    lifetime_s: u64,
+) -> String {
+    let mut jti = [0u8; 16];
+    crate::rng::fill(&mut jti);
+    let exp = now + lifetime_s;
+    let ekb = key.sign(EKB_DOMAIN, &ekb_message(ek, &jti, exp));
+    let claims = LocalCertClaims {
+        t: "lcert".into(),
+        v: PROTOCOL_VERSION,
+        sub: key.fingerprint(),
+        sub_key: key.public().to_wire(),
+        ek: Bytes(*ek),
+        ekb: Bytes(ekb),
+        name: name.chars().take(MAX_NAME_CHARS).collect(),
+        iat: now,
+        exp,
+        jti: Bytes(jti),
+    };
+    issue(key, TokenType::LocalCert, &claims)
+}
+
+/// Verify a local certificate: self-signed by the key bound to `sub`, the `ekb` binding intact, within the cert
+/// lifetime. `expect_sub`, when given, must be the subject (the identity the caller pinned at pairing).
+pub fn verify_local_cert(
+    raw: &str,
+    expect_sub: Option<&Fingerprint>,
+    now: u64,
+) -> Result<Verified<LocalCertClaims>, TokenError> {
+    let sp = split_max(raw, MAX_CERT_LEN)?;
+    let c: LocalCertClaims = parse_strict(&sp.payload)?;
+    check_type_version(&c.t, TokenType::LocalCert, c.v)?;
+    let sub_key = bound_key(&c.sub_key, &c.sub)?;
+    if !sub_key.verify(&TokenType::LocalCert.domain(), &sp.payload, &sp.sig) {
+        return Err(TokenError::Signature);
+    }
+    check_window(c.iat, c.exp, now, lifetime::CERT_S)?;
+    // a local certificate may carry no name at all: the one handed to a caller that may not learn it (the named
+    // and the nameless one are signed by the same key over the same encryption key and expiry)
+    if !c.name.is_empty() {
+        check_chars(&c.name, MAX_NAME_CHARS, "name")?;
+    }
+    if let Some(e) = expect_sub {
+        if e != &c.sub {
+            return Err(TokenError::Claims("sub"));
+        }
+    }
+    if !sub_key.verify(
+        EKB_DOMAIN,
+        &ekb_message(c.ek.as_bytes(), c.jti.as_bytes(), c.exp),
+        c.ekb.as_bytes(),
+    ) {
+        return Err(TokenError::Claims("ekb"));
+    }
+    Ok(finish(raw, c))
+}
+
 /// Verify a contact grant. `expect_iss` is the recipient the envelope is addressed to; `expect_sub` is the sender the
 /// socket (relay) or session (daemon) proved. Either may be `None` when the caller checks them itself.
 pub fn verify_contact(
@@ -604,6 +711,76 @@ mod tests {
             exp,
             jti: Bytes([3u8; 16]),
         }
+    }
+
+    #[test]
+    fn local_cert_roundtrip_and_rejections() {
+        let k = key(21);
+        let enc = crate::kem::EncSecret::generate();
+        let ek = enc.public_bytes();
+        let raw = issue_local_cert(&k, &ek, "alpha", 1_000_000, 86_400);
+        let v = verify_local_cert(&raw, Some(&k.fingerprint()), 1_000_100).unwrap();
+        assert_eq!(v.claims.ek.as_bytes(), &ek[..]);
+        assert_eq!(v.claims.name, "alpha");
+        // another identity's fingerprint is not the subject
+        assert!(verify_local_cert(&raw, Some(&key(22).fingerprint()), 1_000_100).is_err());
+        // a local certificate is never a CA certificate, whatever key is offered as the CA
+        assert!(verify_cert(&raw, &k.public(), 1_000_100).is_err());
+        // a tampered payload (the name swapped) fails the signature
+        let sp = split_max(&raw, MAX_CERT_LEN).unwrap();
+        let mut claims: serde_json::Value = serde_json::from_slice(&sp.payload).unwrap();
+        claims["name"] = serde_json::Value::String("mallory".into());
+        let forged = encode(&serde_json::to_vec(&claims).unwrap(), &sp.sig);
+        assert!(verify_local_cert(&forged, Some(&k.fingerprint()), 1_000_100).is_err());
+        // expired
+        assert!(
+            verify_local_cert(&raw, Some(&k.fingerprint()), 1_000_000 + 86_401 + 1_000).is_err()
+        );
+    }
+
+    #[test]
+    fn a_local_grant_cannot_be_relabelled_as_a_relay_grant() {
+        let iss = key(31);
+        let sub = key(32);
+        let raw = issue_contact(
+            &iss,
+            &sub.fingerprint(),
+            Scope::Local,
+            vec![Cap::Chat],
+            1_000_000,
+            3600,
+        );
+        let v = verify_contact(
+            &raw,
+            Some(&iss.fingerprint()),
+            Some(&sub.fingerprint()),
+            1_000_010,
+        )
+        .unwrap();
+        assert_eq!(v.claims.scope, Scope::Local);
+        // the scope is inside the signed claims: changing it to "send" (the stripped local flag) breaks the signature
+        let sp = split(&raw).unwrap();
+        let mut claims: serde_json::Value = serde_json::from_slice(&sp.payload).unwrap();
+        claims["scope"] = serde_json::Value::String("send".into());
+        let relabelled = encode(&serde_json::to_vec(&claims).unwrap(), &sp.sig);
+        assert_eq!(
+            verify_contact(&relabelled, None, None, 1_000_010).unwrap_err(),
+            TokenError::Signature
+        );
+        // and a "send" grant cannot be made local by the same trick
+        let send = issue_contact(
+            &iss,
+            &sub.fingerprint(),
+            Scope::Send,
+            vec![Cap::Chat],
+            1_000_000,
+            3600,
+        );
+        let sp = split(&send).unwrap();
+        let mut claims: serde_json::Value = serde_json::from_slice(&sp.payload).unwrap();
+        claims["scope"] = serde_json::Value::String("local".into());
+        let relabelled = encode(&serde_json::to_vec(&claims).unwrap(), &sp.sig);
+        assert!(verify_contact(&relabelled, None, None, 1_000_010).is_err());
     }
 
     #[test]

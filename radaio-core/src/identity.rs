@@ -39,6 +39,15 @@ impl IdentityKey {
         }
     }
 
+    /// A second handle on the same key for a component that needs its own (a connection's signer), without the
+    /// seed passing through the stack.
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        IdentityKey {
+            sk: self.sk.clone(),
+        }
+    }
+
     /// The 32-byte seed, for the on-disk identity file. Wrapped so it is wiped on drop.
     pub fn seed(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.sk.to_bytes())

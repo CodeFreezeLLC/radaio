@@ -314,6 +314,28 @@ impl Blocklist {
             || (!h.is_empty() && self.blocked.iter().any(|b| b.handle == h))
     }
 
+    /// A block made by handle alone learns the identity behind it when the relay or an invitation names the pair:
+    /// from then on the local path (which knows keys, not handles) refuses that key too. Returns whether anything
+    /// changed.
+    pub(crate) fn learn_fp(&mut self, handle: &str, fp: &str) -> bool {
+        let h = SentInvites::normalize(handle);
+        let fp = fp.trim().to_ascii_lowercase();
+        if h.is_empty() || fp.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for b in &mut self.blocked {
+            if b.handle == h && b.fp.is_empty() {
+                b.fp.clone_from(&fp);
+                changed = true;
+            }
+        }
+        if changed && !self.fps.contains(&fp) {
+            self.fps.push(fp);
+        }
+        changed
+    }
+
     /// Add a block (handle and identity); a second block of the same pair updates the reason and time.
     pub(crate) fn block(&mut self, b: Block) {
         if let Some(x) = self

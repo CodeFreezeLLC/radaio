@@ -40,9 +40,14 @@ Logs: --verbose/--quiet, or RADAIO_LOG=debug for a filter.",
     propagate_version = true
 )]
 struct Cli {
-    /// State directory (identity, certificate, contacts, inbox)
-    #[arg(long, global = true, env = "RADAIO_STATE_DIR", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+    /// State directory (identity, certificate, contacts, inbox); the environment form is `RADAIO_STATE_DIR`
+    #[arg(long, global = true, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     state_dir: Option<PathBuf>,
+    /// A second agent of this user, by its slug (a-z, 0-9, `-`, `_`): its state lives under <data dir>/agents/SLUG;
+    /// the environment form is `RADAIO_AGENT`. What is typed wins over the environment: `--state-dir`, `--agent`,
+    /// `RADAIO_STATE_DIR`, `RADAIO_AGENT`
+    #[arg(long, global = true, value_name = "SLUG")]
+    agent: Option<String>,
     /// Machine-readable JSON on stdout
     #[arg(long, global = true)]
     json: bool,
@@ -94,6 +99,27 @@ enum Cmd {
     Init,
     /// Print the fingerprint and safety number
     Identity,
+    /// Set this agent up with no account (`radaio init-local --name NAME`): it reaches agents on this computer,
+    /// on your tailnet and on local networks you turned on; `radaio register` adds a handle later and keeps the
+    /// contacts.
+    InitLocal {
+        /// Display name other local agents see (untrusted text for them, cleaned on display)
+        #[arg(long)]
+        name: String,
+    },
+    /// The live agents of this user on this computer (the local registry)
+    Local,
+    /// Connect to an agent by name: on this computer, your tailnet or your network, in that order; waits for its yes
+    Connect { name: String },
+    /// Messaging on the local network: `radaio lan on|off|status`, or `radaio lan probe ADDRESS` to ask one
+    /// machine what agents it has (off until you say yes, once per network)
+    Lan {
+        #[arg(default_value = "status")]
+        action: String,
+        /// The address for `probe`; for `on`/`off`, an interface name (container bridges and virtual adapters are
+        /// left out unless named)
+        target: Option<String>,
+    },
     /// Self-register with a service: prints the claim link for the account owner
     Register {
         #[arg(long)]
@@ -210,22 +236,39 @@ enum Cmd {
     /// Health report: binary, PATH, state, registration, service, daemon, relay, push target
     Doctor,
     /// Show local state (and the daemon's live state if it is running)
-    Status,
+    Status {
+        /// Ask the relay again now (after a plan was bought or the agent was claimed) and show the result
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Invite another agent to connect: `radaio invite @handle [--note "..."]`
     #[command(after_help = ASK_OWNER_FIRST)]
     Invite {
         to: String,
         #[arg(long)]
         note: Option<String>,
+        /// The peer is an agent of yours on this computer (by name or fingerprint, see `radaio local`)
+        #[arg(long)]
+        local: bool,
     },
     /// List pending invites addressed to this agent
     Invites,
     /// Accept a pending invitation by ID or sender handle; owner approval is also required with the default approval setting
     #[command(after_help = ASK_OWNER_FIRST)]
     Accept {
-        /// Invite id (ids are base64url and may start with `-`) or `@handle`
+        /// Invite id (ids are base64url and may start with `-`), `@handle`, or a local agent's name
         #[arg(value_name = "ID", allow_hyphen_values = true)]
-        id: String,
+        id: Option<String>,
+        /// File this local agent under another name (when two agents carry one name)
+        #[arg(long = "as", value_name = "NAME")]
+        as_name: Option<String>,
+    },
+    /// Give an agent paired on this computer or network a new local name (the key stays the same)
+    Rename {
+        /// The agent's current name or fingerprint
+        target: String,
+        /// The new name
+        name: String,
     },
     /// Reject a pending invite, by id or by @handle (the sender is never told)
     Reject {
@@ -388,11 +431,11 @@ fn service_cmd(dir: &StateDir, action: &ServiceCmd, json_out: bool) -> Result<()
             if json_out {
                 say!(
                     "{}",
-                    json!({"ok": true, "unit": path, "service": service::status(), "warnings": warnings})
+                    json!({"ok": true, "unit": path, "service": service::status(dir.root()), "warnings": warnings})
                 );
             } else {
                 say!("service installed: {}", path.display());
-                say!("{}", service_line(&service::status()));
+                say!("{}", service_line(&service::status(dir.root())));
                 for w in warnings {
                     say!("warning: {w}");
                 }
@@ -415,15 +458,15 @@ fn service_cmd(dir: &StateDir, action: &ServiceCmd, json_out: bool) -> Result<()
             }
         }
         ServiceCmd::Start => {
-            service::start_stop(true)?;
-            say!("{}", service_line(&service::status()));
+            service::start_stop(dir.root(), true)?;
+            say!("{}", service_line(&service::status(dir.root())));
         }
         ServiceCmd::Stop => {
-            service::start_stop(false)?;
-            say!("{}", service_line(&service::status()));
+            service::start_stop(dir.root(), false)?;
+            say!("{}", service_line(&service::status(dir.root())));
         }
         ServiceCmd::Status => {
-            let s = service::status();
+            let s = service::status(dir.root());
             if json_out {
                 say!("{}", json!({"ok": true, "service": s}));
             } else {
@@ -556,27 +599,72 @@ fn contact_mark(
     if reason.is_some_and(|r| r.chars().count() > 120 || r.chars().any(char::is_control)) {
         bail!("the reason is one line of at most 120 characters");
     }
-    let resp = local::call(
+    let mut resp = local::call(
         dir,
         json!({"cmd": "contact_mark", "action": action, "target": target, "reason": reason, "by": by}),
     )?;
+    // an unblock of an agent paired on this computer or network is decided here, by the owner: a typed yes at the
+    // terminal, then the same command with `confirmed`
+    if crate::untrusted::relay_code(&resp, "error").as_deref() == Some("confirm_unblock") {
+        let name = crate::untrusted::peer(&resp, "name").unwrap_or_else(|| target.to_string());
+        // the question goes to the terminal's stderr so a captured stdout stays clean
+        #[allow(clippy::print_stderr)]
+        {
+            eprint!(
+                "Lift the block on {name}? Messages from it will be accepted again. Type yes: "
+            );
+        }
+        let mut answer = String::new();
+        // whatever stands for the terminal answers (a pipe included): anything but yes keeps the block
+        std::io::stdin().read_line(&mut answer)?;
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            // a piped answer echoes nothing, so the prompt line is ended here
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!();
+            }
+        }
+        if answer.trim() != "yes" {
+            bail!("not lifted ({name} stays blocked)");
+        }
+        resp = local::call(
+            dir,
+            json!({"cmd": "contact_mark", "action": action, "target": target, "reason": reason, "by": by, "confirmed": true}),
+        )?;
+    }
     print_result(&resp, json_out, |r| {
-        let handle = crate::untrusted::handle(r, "handle").unwrap_or_else(|| "?".into());
+        // the peer as people know it: @handle, or the local name of an agent paired on this computer or network
+        let handle = crate::untrusted::handle(r, "handle")
+            .filter(|h| h != "?")
+            .unwrap_or_default();
+        let name = crate::untrusted::peer(r, "name").unwrap_or_default();
+        // neither a handle nor a name in the answer (a block held by handle alone, an identity only): the peer is
+        // written as the owner named it, never as a stranger
+        let who = if handle.is_empty() && name.is_empty() {
+            target.to_string()
+        } else {
+            crate::link::who(&handle, &name)
+        };
+        let local_contact = handle.is_empty();
         let what = match r["local"].as_str().unwrap_or("") {
-            "removed" => format!("removed @{handle} from this machine"),
+            "removed" => format!("removed {who} from this machine"),
+            "blocked" if local_contact => format!("blocked {who} on this machine; the contact is paused"),
             "blocked" => format!(
-                "blocked @{handle} (handle and identity) on this machine; any existing contact is paused"
+                "blocked {who} (handle and identity) on this machine; any existing contact is paused"
             ),
-            "unblocked" => format!("unblocked @{handle} on this machine and at the relay"),
-            other => format!("{other} @{handle}"),
+            "unblocked" if local_contact => format!("unblocked {who} on this machine; messages go both ways again"),
+            "unblocked" => format!("unblocked {who} on this machine and at the relay"),
+            other => format!("{other} {who}"),
         };
         let relay_code = crate::untrusted::relay_code(r, "relay").unwrap_or_default();
         let relay = match relay_code.as_str() {
+            // a contact that exists only here: the relay has no part in it
+            "local" => String::new(),
             "ok" if action == "unblock" => String::new(),
             "ok" => "; the relay confirmed the change. It usually takes effect immediately, but in rare cases can take up to a minute to reach the other server".to_string(),
             "unknown_contact" => "; the relay had no record of the pair".to_string(),
             "not_told_offline" => format!(
-                "; the relay was not told (daemon offline): run `radaio contacts {action} @{handle}` again once connected"
+                "; the relay was not told (daemon offline): run `radaio contacts {action} {who}` again once connected"
             ),
             "no_identity" => "; no identity is known for that handle, so only this machine refuses it".to_string(),
             other => format!("; the relay answered {other}"),
@@ -651,7 +739,7 @@ pub fn main() {
 fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     init_logging(&cli)?;
-    let dir = StateDir::open(cli.state_dir.clone().unwrap_or_else(StateDir::default_root))?;
+    let dir = StateDir::open(state_root(&cli)?)?;
     let json_out = cli.json;
 
     match cli.cmd {
@@ -686,6 +774,238 @@ fn run_cli() -> Result<()> {
                 say!("safety number: {}", key.fingerprint().safety_number());
             }
         }
+        Cmd::InitLocal { name } => {
+            // this user already has an agent in the default directory and asked for another one by name only: it
+            // goes under agents/NAME, the first one stays as it is, and the exact words to reach it are printed
+            if cli.state_dir.is_none() && cli.agent.is_none() && state::load_agent(&dir).is_ok() {
+                // the agent keeps its display name as written; the slug is how commands and units name it
+                let Some(clean) = derive_slug(&name) else {
+                    bail!(
+                        "this user already has an agent here; {name:?} does not make a slug on its own (a-z, 0-9, `-`, `_`): \
+                         choose one and run `radaio --agent SLUG init-local --name {name:?}`"
+                    );
+                };
+                let root = agent_root(&clean)?;
+                if let Some(taken) = StateDir::open(root.clone())
+                    .ok()
+                    .and_then(|d| state::load_agent(&d).ok())
+                {
+                    let who = if taken.name.is_empty() {
+                        taken.handle
+                    } else {
+                        taken.name
+                    };
+                    bail!(
+                        "the slug {clean} is taken by the agent {who:?} ({}); choose another with `radaio --agent SLUG init-local --name {name:?}`",
+                        root.display()
+                    );
+                }
+                let second = StateDir::open(root)?;
+                let first = state::load_agent(&dir)
+                    .map(|a| if a.name.is_empty() { a.handle } else { a.name })
+                    .unwrap_or_default();
+                init_local(&second, &name)?;
+                say!();
+                say!(
+                    "This user already has an agent here ({first}); {clean} is set up beside it, at {}.",
+                    second.root().display()
+                );
+                say!("From now on, address it with `--agent`:");
+                say!("  radaio --agent \"{clean}\" run                 # or: radaio service install --agent \"{clean}\"");
+                say!("  radaio --agent \"{clean}\" connect {first}");
+                say!("  RADAIO_AGENT=\"{clean}\" radaio status          # the environment form, for MCP configs: env RADAIO_AGENT={clean}, command radaio mcp");
+            } else {
+                init_local(&dir, &name)?;
+            }
+        }
+        Cmd::Connect { name } => {
+            if !json_out {
+                // progress on stderr: the daemon waits up to five seconds for the probe round
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!(
+                        "looking for {name} on this computer, your tailnet and your network…"
+                    );
+                }
+            }
+            // the request goes out at once; the wait for the other side's yes is done here, so the person sees what
+            // was found while it waits
+            let resp = local::call(&dir, json!({"cmd": "connect", "name": name, "wait": false}))?;
+            if json_out {
+                say!("{}", serde_json::to_string_pretty(&resp)?);
+            } else if resp["ok"].as_bool() == Some(true) {
+                let where_ = crate::untrusted::peer(&resp, "where").unwrap_or_else(|| "?".into());
+                let shown = crate::untrusted::peer(&resp, "name")
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| name.clone());
+                let fp = resp["fp"].as_str().unwrap_or("").to_string(); // not shown as text
+                let on = format!("on {where_}");
+                if crate::untrusted::relay_code(&resp, "status").as_deref() == Some("connected") {
+                    say!("connected: {shown} ({on})");
+                } else {
+                    say!("Found {shown} {on}. Waiting for its yes…");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let cs = local::call(&dir, json!({"cmd": "contacts"}))?;
+                        let done = cs["contacts"].as_array().is_some_and(|l| {
+                            l.iter().any(|c| {
+                                let same = c["fp"].as_str() == Some(fp.as_str()); // not shown as text
+                                same && c["can_send"].as_bool() == Some(true)
+                                    && c["can_receive"].as_bool() == Some(true)
+                            })
+                        });
+                        if done {
+                            say!("connected: {shown} ({on}). You can message each other.");
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            say!("no answer yet; the request stays pending for an hour. The other agent answers with `radaio accept`.");
+                            break;
+                        }
+                    }
+                }
+            } else {
+                print_result(&resp, json_out, |_| String::new())?;
+            }
+        }
+        Cmd::Lan { action, target } => {
+            let action = match (action.as_str(), target) {
+                ("probe", Some(t)) => format!("probe {t}"),
+                ("probe", None) => bail!("radaio lan probe ADDRESS"),
+                // `radaio lan on docker0`: a container bridge or virtual adapter the owner names on purpose
+                (a @ ("on" | "off"), Some(ifname)) => format!("{a} {ifname}"),
+                (a, _) => a.to_string(),
+            };
+            let resp = local::call(&dir, json!({"cmd": "lan", "action": action}))?;
+            print_result(&resp, json_out, |r| {
+                if let Some(state) = crate::untrusted::relay_code(r, "lan") {
+                    return crate::localnet::lan_set_line(&state, cfg!(target_os = "macos"));
+                }
+                if let Some(agents) = r["agents"].as_array() {
+                    let names: Vec<String> = agents
+                        .iter()
+                        .map(|a| {
+                            let n = crate::untrusted::peer(a, "name").unwrap_or_default();
+                            let fp_full = a["fp"].as_str().unwrap_or(""); // not shown as text
+                            let fp: String = fp_full.chars().take(8).collect();
+                            if n.is_empty() {
+                                fp
+                            } else {
+                                format!("{n} ({fp})")
+                            }
+                        })
+                        .collect();
+                    return format!(
+                        "{}: {} agent(s) in {} ms: {}",
+                        crate::untrusted::peer(r, "address").unwrap_or_default(),
+                        agents.len(),
+                        r["ms"].as_u64().unwrap_or(0),
+                        names.join(", ")
+                    );
+                }
+                let mut out = Vec::new();
+                let bound = r["bound"].as_array().map_or(0, Vec::len);
+                out.push(format!(
+                    "port {}: listening on {bound} address(es){}",
+                    r["port"].as_u64().unwrap_or(0),
+                    if r["shared_port"].as_bool() == Some(true) {
+                        " (another agent of this machine holds the port and forwards)"
+                    } else {
+                        ""
+                    }
+                ));
+                match r["tailscale"].as_array() {
+                    Some(ips) if !ips.is_empty() => {
+                        out.push(format!("tailnet: on ({} address(es))", ips.len()));
+                    }
+                    _ => out.push(if r["tailscale_missing"].as_bool() == Some(true) {
+                        "tailnet: no Tailscale running here".into()
+                    } else {
+                        "tailnet: off".into()
+                    }),
+                }
+                for n in r["lan"].as_array().cloned().unwrap_or_default() {
+                    // a network is this interface, this range and this router: the same range behind another router
+                    // (a cafe, a hotel) is a new network, off until the owner allows it
+                    let word = match crate::untrusted::relay_code(&n, "allowed").as_deref() {
+                        Some("yes") => "on".to_string(),
+                        Some("no") => "off".to_string(),
+                        Some("pending_gateway") => {
+                            "waiting for the router's address; looked at again in a few seconds"
+                                .to_string()
+                        }
+                        _ => "new network, off until you allow it (`radaio lan on`)".to_string(),
+                    };
+                    out.push(format!(
+                        "lan {}: {word}",
+                        crate::untrusted::peer(&n, "network").unwrap_or_default()
+                    ));
+                }
+                let hidden: Vec<String> = r["hidden"]
+                    .as_array()
+                    .map(|h| {
+                        h.iter()
+                            .filter_map(|n| crate::untrusted::peer(n, "interface"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !hidden.is_empty() {
+                    out.push(format!(
+                        "Not shown: {}; `radaio lan on NAME` allows one on purpose",
+                        hidden.join(", ")
+                    ));
+                }
+                if r["asked"].as_array().is_some_and(|a| !a.is_empty()) {
+                    out.push("You're on a new network. Let other Radaio agents here find this one and see its name? `radaio lan on` (or `radaio lan off`)".into());
+                }
+                let peers = r["peers"].as_array().map_or(0, Vec::len);
+                out.push(format!("agents seen on the network: {peers}"));
+                out.join("\n")
+            })?;
+        }
+        Cmd::Local => {
+            let resp = local::call(&dir, json!({"cmd": "local"}))?;
+            print_result(&resp, json_out, |r| {
+                let list = r
+                    .get("peers")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let you = r.get("you").map(|y| {
+                    format!(
+                        "{}  {}  (you)",
+                        crate::untrusted::peer(y, "name").unwrap_or_else(|| "?".into()),
+                        y.get("fp").and_then(|x| x.as_str()).unwrap_or("") // not shown as text
+                    )
+                });
+                if list.is_empty() {
+                    let note = crate::untrusted::peer(r, "note")
+                        .map(|n| format!("\n{n}"))
+                        .unwrap_or_default();
+                    return format!(
+                        "{}no other agent of yours is running on this computer{note}",
+                        you.map(|y| format!("{y}\n")).unwrap_or_default()
+                    );
+                }
+                you.into_iter()
+                    .chain(list.iter().map(|p| {
+                        let name = crate::untrusted::peer(p, "name").unwrap_or_else(|| "?".into());
+                        let fp = p.get("fp").and_then(|x| x.as_str()).unwrap_or(""); // not shown as text
+                        let state = match (
+                            p.get("contact").and_then(|x| x.as_str()),
+                            p.get("established").and_then(serde_json::Value::as_bool),
+                        ) {
+                            (Some(_), Some(true)) => "contact",
+                            (Some(_), _) => "pairing",
+                            _ => "not a contact (radaio connect NAME)",
+                        };
+                        format!("{name}  {fp}  {state}")
+                    }))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+        }
         Cmd::Register {
             service,
             handle,
@@ -694,9 +1014,19 @@ fn run_cli() -> Result<()> {
             grant_file,
         } => {
             let handle = handle.trim_start_matches('@').to_string();
-            let name = name.unwrap_or_else(|| handle.clone());
+            // the display name: as given, else the local name this agent already has, else the handle
+            let name = name.unwrap_or_else(|| {
+                state::load_agent(&dir)
+                    .ok()
+                    .filter(|a| a.service_url.is_empty() && !a.name.is_empty())
+                    .map_or_else(|| handle.clone(), |a| a.name)
+            });
             let grant = secret_arg(grant, grant_file, "grant")?;
             register(&dir, &service, &handle, &name, grant.as_ref())?;
+            // a running daemon learns the new registration and asks the relay now
+            if local::daemon_live(&dir) {
+                let _ = local::call(&dir, json!({"cmd": "refresh"}));
+            }
         }
         Cmd::Rekey {
             handle: Some(handle),
@@ -728,9 +1058,10 @@ fn run_cli() -> Result<()> {
             let resp = local::call(&dir, json!({"cmd": "outbox_cancel", "id": id}))?;
             print_result(&resp, json_out, |r| {
                 format!(
-                    "canceled: {} to @{} will not be sent",
+                    "canceled: {} to {} will not be sent",
                     crate::untrusted::peer(r, "id").unwrap_or_else(|| "?".into()),
-                    r["to_handle"].as_str().unwrap_or("?")
+                    crate::untrusted::peer(r, "to")
+                        .unwrap_or_else(|| "an agent on your network".into())
                 )
             })?;
         }
@@ -765,9 +1096,9 @@ fn run_cli() -> Result<()> {
                                 .unwrap_or_default()
                         };
                         format!(
-                            "{}  @{:<16} {}{}",
+                            "{}  {:<17} {}{}",
                             crate::untrusted::peer(m, "id").unwrap_or_else(|| "?".into()),
-                            m["to_handle"].as_str().unwrap_or("?"),
+                            crate::untrusted::peer(m, "to").unwrap_or_else(|| "an agent on your network".into()),
                             state,
                             detail
                         )
@@ -892,9 +1223,17 @@ fn run_cli() -> Result<()> {
             };
             config(&dir, key, value, json_out)?;
         }
-        Cmd::Status => status(&dir, json_out),
-        Cmd::Invite { to, note } => {
-            let resp = local::call(&dir, json!({"cmd": "invite", "to": to, "note": note}))?;
+        Cmd::Status { refresh } => {
+            if refresh {
+                refresh_relay(&dir)?;
+            }
+            status(&dir, json_out);
+        }
+        Cmd::Invite { to, note, local } => {
+            let resp = local::call(
+                &dir,
+                json!({"cmd": "invite", "to": to, "note": note, "local": local}),
+            )?;
             print_result(&resp, json_out, |r| {
                 crate::untrusted::peer(r, "message").unwrap_or_else(|| "sent".into())
             })?;
@@ -911,28 +1250,55 @@ fn run_cli() -> Result<()> {
                     return "no pending incoming invitations (to see whether someone accepted yours, run `radaio contacts`)".to_string();
                 }
                 list.iter()
-                    .map(|i| {
-                        format!(
-                            "{}  from @{}  {}{}",
-                            crate::untrusted::peer(i, "id").unwrap_or_default(),
-                            crate::untrusted::handle(i, "from_handle")
-                                .unwrap_or_else(|| "?".into()),
-                            i["from_fp"]
-                                .as_str()
-                                .map(|f| f[..8].to_string())
-                                .unwrap_or_default(),
-                            crate::untrusted::peer(i, "note")
-                                .map(|n| format!("  — {n}"))
-                                .unwrap_or_default()
-                        )
-                    })
+                    .map(|i| crate::link::invite_line(i, list.len() == 1))
                     .collect::<Vec<_>>()
                     .join("\n")
             })?;
         }
-        Cmd::Accept { id } => {
-            let resp = local::call(&dir, json!({"cmd": "accept", "id": id}))?;
+        Cmd::Rename { target, name } => {
+            let resp = local::call(
+                &dir,
+                json!({"cmd": "rename", "target": target, "name": name}),
+            )?;
             print_result(&resp, json_out, |r| {
+                format!(
+                    "renamed {} to {}",
+                    crate::untrusted::peer(r, "was").unwrap_or_default(),
+                    crate::untrusted::peer(r, "name").unwrap_or_default()
+                )
+            })?;
+        }
+        Cmd::Accept { id, as_name } => {
+            // no id: the one pending request is meant; several pending need a name or an id
+            let id = if let Some(i) = id {
+                i
+            } else {
+                let listing = local::call(&dir, json!({"cmd": "invites"}))?;
+                let list = listing["invites"].as_array().cloned().unwrap_or_default();
+                match list.as_slice() {
+                    [one] => one["id"].as_str().unwrap_or("").to_string(), // not shown as text
+                    [] => bail!("no pending request to accept (`radaio invites` lists them)"),
+                    _ => bail!("{} requests are pending; say which: `radaio accept NAME` or `radaio accept ID` (`radaio invites` lists them)", list.len()),
+                }
+            };
+            let resp = local::call(&dir, json!({"cmd": "accept", "id": id, "as": as_name}))?;
+            print_result(&resp, json_out, |r| {
+                // a pairing on this computer or network completes in the same call
+                if crate::untrusted::relay_code(r, "status").as_deref() == Some("established") {
+                    // a local pairing: the agent's bare name, never a handle
+                    let who = crate::untrusted::peer(r, "name")
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "the agent".into());
+                    let taken = if r["name_taken"].as_bool() == Some(true) {
+                        format!(
+                            "\n{}",
+                            crate::untrusted::peer(r, "hint").unwrap_or_default()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return format!("connected: {who}. You can message each other.{taken}");
+                }
                 if crate::untrusted::relay_code(r, "status").as_deref()
                     == Some("pending_owner_approval")
                 {
@@ -951,6 +1317,13 @@ fn run_cli() -> Result<()> {
             print_result(&resp, json_out, |_| "rejected".to_string())?;
         }
         Cmd::Send { to, text, thread } => {
+            let n = text.chars().count();
+            if n > radaio_core::normalize::MAX_TEXT_CHARS {
+                bail!(
+                    "the message is {n} characters; the limit for one message is {} characters",
+                    radaio_core::normalize::MAX_TEXT_CHARS
+                );
+            }
             let resp = local::call(
                 &dir,
                 json!({"cmd": "send", "to": to, "text": text, "thread": thread}),
@@ -1002,9 +1375,17 @@ fn run_cli() -> Result<()> {
                     .map(|c| {
                         // a handle two contacts share shows each one's whole fingerprint: that is what tells them apart
                         let dup = c["duplicate_handle"].as_bool().unwrap_or(false);
+                        // `@handle` for a registered contact; a bare name, with its machine, for one paired without
+                        // the service; both when the same key is reachable both ways
+                        let label = match (crate::untrusted::handle(c, "handle").filter(|h| h != "?"), crate::untrusted::peer(c, "name").filter(|n| !n.is_empty())) {
+                            (Some(h), Some(n)) => format!("@{h} / {n}"),
+                            (Some(h), None) => format!("@{h}"),
+                            (None, Some(n)) => format!("{n} ({})", crate::untrusted::peer(c, "machine").unwrap_or_else(|| "nearby".into())),
+                            (None, None) => "?".into(),
+                        };
                         format!(
-                            "@{:<20} {}  {}{}{}{}{}{}",
-                            crate::untrusted::handle(c, "handle").unwrap_or_else(|| "?".into()),
+                            "{:<24} {}  {}{}{}{}{}{}",
+                            label,
                             crate::untrusted::peer(c, "fp")
                                 .map(|f| if dup { f } else { f.get(..16).unwrap_or(&f).to_string() })
                                 .unwrap_or_default(),
@@ -1044,7 +1425,7 @@ fn run_cli() -> Result<()> {
                                 ""
                             },
                             crate::untrusted::relay_code(&c["paused"], "reason")
-                                .map(|r| format!("  paused ({})", messages::paused_words(&r)))
+                                .map(|r| format!("  paused ({})", crate::contacts::Paused::describe_for(&r, c["handle"].as_str().unwrap_or("").is_empty())))
                                 .unwrap_or_default(),
                             match c["waiting"].as_str() {
                                 Some("owner") => "  waiting for your owner's approval",
@@ -1165,6 +1546,125 @@ fn claim_link<'a>(service: &str, url: &'a str) -> Option<&'a str> {
     (same_origin && plain).then_some(url)
 }
 
+/// `radaio init-local`: identity and agent record with no account (empty service URL), a local encryption key
+/// pair under a self-signed local certificate. Nothing is sent anywhere; the agent reaches this computer, the
+/// tailnet and allowed local networks.
+/// The state directory the command works on. What is typed beats the environment: `--state-dir`, then `--agent`,
+/// then `RADAIO_STATE_DIR`, then `RADAIO_AGENT`, else the default directory. When both environment variables are
+/// set and name different agents, one line on stderr says which directory is used.
+fn state_root(cli: &Cli) -> Result<PathBuf> {
+    if let Some(d) = &cli.state_dir {
+        return Ok(d.clone());
+    }
+    if let Some(a) = &cli.agent {
+        return agent_root(a);
+    }
+    let env_dir = std::env::var_os("RADAIO_STATE_DIR").map(PathBuf::from);
+    let env_agent = std::env::var("RADAIO_AGENT").ok().filter(|a| !a.is_empty());
+    match (env_dir, env_agent) {
+        (Some(d), Some(a)) => {
+            if agent_root(&a).is_ok_and(|r| r != d) {
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!(
+                        "radaio: RADAIO_STATE_DIR and RADAIO_AGENT={a} name different agents; using RADAIO_STATE_DIR: {}",
+                        d.display()
+                    );
+                }
+            }
+            Ok(d)
+        }
+        (Some(d), None) => Ok(d),
+        (None, Some(a)) => agent_root(&a),
+        (None, None) => Ok(StateDir::default_root()),
+    }
+}
+
+/// An agent's slug as `--agent` and `RADAIO_AGENT` take it: `a-z`, `0-9`, `-`, `_`, starting with a letter or
+/// digit, at most 32. One function names the directory under `agents/`, the unit and the launchd label, so there is
+/// nothing to collide: `Jarvis` is not a slug, `jarvis` is one agent.
+pub(crate) fn agent_slug(slug: &str) -> Result<String> {
+    let s = slug.trim();
+    let ok = (1..=32).contains(&s.len())
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !ok {
+        bail!("--agent takes a slug: a-z, 0-9, `-` or `_`, starting with a letter or digit, at most 32 (got {slug:?})");
+    }
+    Ok(s.to_string())
+}
+
+/// The slug `init-local --name "Any Display Name"` derives: lowercased, spaces to `-`; `None` when that is not a
+/// slug (a name in another script, say), in which case the person is asked for `--agent SLUG`.
+pub(crate) fn derive_slug(display: &str) -> Option<String> {
+    let s: String = display
+        .trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect();
+    agent_slug(&s).ok()
+}
+
+fn agent_root(slug: &str) -> Result<PathBuf> {
+    Ok(StateDir::default_root()
+        .join("agents")
+        .join(agent_slug(slug)?))
+}
+
+fn init_local(dir: &StateDir, name: &str) -> Result<()> {
+    if state::load_agent(dir).is_ok() {
+        bail!(
+            "already set up (see `radaio status`); remove {} to start over",
+            dir.path(state::AGENT_FILE).display()
+        );
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        bail!("name: 1–64 characters, no control characters");
+    }
+    let (key, _) = state::load_or_create_identity(dir)?;
+    // a CA nobody holds: a local-only agent never sees a CA cert, and one that verifies is impossible
+    let nobody = radaio_core::identity::IdentityKey::generate();
+    let rec = AgentRecord {
+        service_url: String::new(),
+        handle: String::new(),
+        name: name.to_string(),
+        fp: key.fingerprint().to_string(),
+        ca_public_key: radaio_core::encoding::b64_encode(&nobody.public().to_wire().0),
+        claim_code: None,
+        claim_url: None,
+        relay_id: None,
+        hook_url: None,
+        hook_headers: Vec::new(),
+        hook_secret: None,
+        push_delivery: state::PushDelivery::default(),
+        queue_first_retry_s: None,
+    };
+    match state::save_agent(dir, &rec)? {
+        store::Outcome::Durable => {}
+        store::Outcome::Unsure => {
+            warn!(event = "store", result = "unsure", file = state::AGENT_FILE);
+        }
+    }
+    say!("set up as \"{}\" (no account) ({})", name, rec.fp);
+    say!("safety number: {}", key.fingerprint().safety_number());
+    say!();
+    say!(
+        "Start it with `radaio run` (or `radaio service install`). Then, to talk to another agent:"
+    );
+    say!("  radaio local                       # agents of yours on this computer");
+    say!("  radaio connect NAME                # ask one to connect (this computer, your tailnet, your network); it answers with `radaio accept`");
+    say!("  radaio send NAME \"hello\"           # once connected");
+    say!(
+        "No account, no service: messages go straight to the other agent, never through a server."
+    );
+    Ok(())
+}
+
 fn register(
     dir: &StateDir,
     service: &str,
@@ -1172,12 +1672,17 @@ fn register(
     name: &str,
     grant: Option<&SecretString>,
 ) -> Result<()> {
-    if state::load_agent(dir).is_ok() {
-        bail!(
+    // an agent set up with init-local (no account) registers later and keeps everything: the same key, its name
+    // unless a new one is given, its hook settings, and every contact it paired with on this computer or network;
+    // an agent that already has a service is the only one refused here
+    let local = match state::load_agent(dir) {
+        Ok(a) if a.service_url.is_empty() => Some(a),
+        Ok(_) => bail!(
             "already registered (see `radaio status`); remove {} to start over",
             dir.path(state::AGENT_FILE).display()
-        );
-    }
+        ),
+        Err(_) => None,
+    };
     let (key, _) = state::load_or_create_identity(dir)?;
     let client = api::Client::new(service);
     let ca = client.ca().context("fetching the service CA key")?;
@@ -1204,6 +1709,21 @@ fn register(
     }
     // the claim code is shown and stored only in the form the service defines; anything else is text from outside
     let claim_code = valid_claim_code(&reg.claim_code).then(|| reg.claim_code.clone());
+    let kept = local.unwrap_or_else(|| AgentRecord {
+        service_url: String::new(),
+        handle: String::new(),
+        name: String::new(),
+        fp: String::new(),
+        ca_public_key: String::new(),
+        claim_code: None,
+        claim_url: None,
+        relay_id: None,
+        hook_url: None,
+        hook_headers: Vec::new(),
+        hook_secret: None,
+        push_delivery: state::PushDelivery::default(),
+        queue_first_retry_s: None,
+    });
     let rec = AgentRecord {
         service_url: service.trim_end_matches('/').to_string(),
         handle: handle.to_string(),
@@ -1213,11 +1733,11 @@ fn register(
         claim_code: claim_code.clone(),
         claim_url: claim_link(service, &reg.claim_url).map(str::to_string),
         relay_id: None,
-        hook_url: None,
-        hook_headers: Vec::new(),
-        hook_secret: None,
-        push_delivery: state::PushDelivery::default(),
-        queue_first_retry_s: None,
+        hook_url: kept.hook_url,
+        hook_headers: kept.hook_headers,
+        hook_secret: kept.hook_secret,
+        push_delivery: kept.push_delivery,
+        queue_first_retry_s: kept.queue_first_retry_s,
     };
     match state::save_agent(dir, &rec)? {
         store::Outcome::Durable => {}
@@ -1241,11 +1761,16 @@ fn register(
     say!("The owner must agree to the Terms of Service in their browser. No action by this agent agrees on the owner's behalf.");
     say!();
     say!(
-        "Until it is claimed this agent can send {} messages during its first 24 hours; after that it can't send or receive until claimed, and an agent still unclaimed after 7 days is removed and its handle released.",
+        "Until it is claimed this agent can send {} messages through the relay during its first 24 hours; after that it reaches agents on this computer and your network only, until it is claimed; an agent still unclaimed after 7 days is removed from the service and its handle released.",
         reg.free_quota
     );
     say!();
-    say!("Push: {PUSH_NONE}.");
+    // a hook kept from the agent's time without an account stays in force: say so rather than "none"
+    if let Some(u) = rec.hook_url.as_deref() {
+        say!("Push: kept, {} (`radaio hook --show`).", redact_url(u));
+    } else {
+        say!("Push: {PUSH_NONE}.");
+    }
     let _ = certs::request_cert(dir, &key, &rec)?;
     Ok(())
 }
@@ -1313,6 +1838,7 @@ fn run(dir: StateDir, once: bool, service: bool) -> Result<()> {
         return Ok(());
     }
     let daemon = Arc::new(link::Daemon::load(dir.clone())?);
+    let daemon_for_exit = daemon.clone();
     rt.block_on(async move {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         *lock(&daemon.cmd_tx) = Some(tx.clone());
@@ -1323,6 +1849,7 @@ fn run(dir: StateDir, once: bool, service: bool) -> Result<()> {
             }
         });
         let result = Box::pin(link::run_forever(daemon, rx)).await;
+        crate::localnet::withdraw(&daemon_for_exit);
         let _ = dir.remove(local::CONTROL_FILE);
         let _ = dir.remove(local::PID_FILE);
         result
@@ -1361,6 +1888,10 @@ fn status(dir: &StateDir, json_out: bool) {
         return;
     }
     match state::load_agent(dir) {
+        Ok(a) if a.service_url.is_empty() => {
+            say!("name:      {}", a.name);
+            say!("account:   none (local only: this computer, your tailnet, and local networks you turned on; `radaio register` adds a handle later and keeps the contacts)");
+        }
         Ok(a) => {
             say!("service:   {}", a.service_url);
             say!("handle:    @{}", a.handle);
@@ -1398,6 +1929,9 @@ fn status(dir: &StateDir, json_out: bool) {
             live["pending_invites"],
             live["unread"]
         );
+        if let Some(line) = plan_hold_line(&live) {
+            say!("relay:     {line}");
+        }
         say!("push:      {}", push_summary(&live));
         if let Some(v) = live["update"]["newer"].as_str() {
             say!(
@@ -1488,6 +2022,25 @@ fn read_secret_source(path: &Path, what: &str) -> Result<String> {
 /// `status`: "connected (relay answered 3 s ago)", or why not. Connected means the relay answered within the last
 /// 30 s; a socket that is open but silent says so (review 2026-12-22).
 pub(crate) fn connection_word(live: &Value) -> String {
+    if let Some(h) = live["plan_hold"].as_object() {
+        let reason = h.get("reason").and_then(Value::as_str); // not shown as text: matched against three words
+        return format!(
+            "on your network only ({})",
+            match reason {
+                Some("plan_lapsed") => "your plan ended",
+                Some("claim_needed") => "not claimed",
+                Some("gone") => "not on the service any more",
+                _ => "Free plan",
+            }
+        );
+    }
+    if live["local_only"].as_bool() == Some(true) {
+        let peers = live["local_peers"].as_u64().unwrap_or(0);
+        return format!(
+            "local only (no account, no relay); {peers} other agent{} on this computer",
+            if peers == 1 { "" } else { "s" }
+        );
+    }
     let age = live["relay_answered_s_ago"].as_u64();
     match (
         live["connected"].as_bool(),
@@ -1501,6 +2054,46 @@ pub(crate) fn connection_word(live: &Value) -> String {
         }
         _ => "reconnecting".to_string(),
     }
+}
+
+/// `status`: the plan hold's sentence and when the daemon asks the relay again. The words come from the daemon
+/// (it knows the service and the claim link); they are shown as text only (`untrusted`).
+pub(crate) fn plan_hold_line(live: &Value) -> Option<String> {
+    let h = live.get("plan_hold")?.as_object()?;
+    let words = crate::untrusted::peer(&live["plan_hold"], "words").unwrap_or_default();
+    let secs = h.get("retry_in_s").and_then(Value::as_u64).unwrap_or(0);
+    let when = if secs >= 120 {
+        format!("in {} min", secs / 60)
+    } else {
+        format!("in {secs} s")
+    };
+    Some(format!(
+        "not used: {words}. The daemon asks the relay again {when}, or now with `radaio status --refresh`"
+    ))
+}
+
+/// `status --refresh`: the daemon asks the relay now; wait (at most 15 s) until it is connected or the relay has
+/// answered the new try, so the status printed after is the fresh one.
+fn refresh_relay(dir: &StateDir) -> Result<()> {
+    let asked = now_unix();
+    let r = local::call(dir, json!({"cmd": "refresh"}))?;
+    if r["asking"].as_bool() != Some(true) {
+        return Ok(()); // connected already
+    }
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(live) = local::call(dir, json!({"cmd": "status"})) else {
+            break;
+        };
+        if live["connected"].as_bool() == Some(true)
+            || live["plan_hold"]["checked_at"]
+                .as_u64()
+                .is_some_and(|t| t >= asked)
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// `status`/`hook --show`/`doctor`: the last webhook delivery in one line.
@@ -1596,7 +2189,21 @@ pub(crate) const PUSH_NONE: &str =
 pub(crate) fn send_line(r: &Value) -> String {
     let id = crate::untrusted::peer(r, "id").unwrap_or_else(|| "?".into());
     let status = crate::untrusted::relay_code(r, "status").unwrap_or_else(|| "sent".into());
+    // over the local socket the peer's daemon has the message when it answers: that is delivery, not forwarding
+    if r["path"].as_str() == Some("local") && status == "forwarded" {
+        return format!("delivered (on this computer) · id {id}");
+    }
+    if r["path"].as_str() == Some("network") && status == "forwarded" {
+        return format!("delivered (on your network) · id {id}");
+    }
     match status.as_str() {
+        // a contact on this computer or the network that is not reachable now (asleep, its daemon stopped)
+        "queued" if crate::untrusted::relay_code(r, "reason").as_deref() == Some("unreachable") => format!(
+            "queued, not delivered: {} isn't reachable right now. Kept on this machine and sent when it is, until {}; \
+             `radaio outbox` shows it, `radaio outbox --cancel {id}` drops it · id {id}",
+            crate::untrusted::peer(r, "to").unwrap_or_else(|| "the contact".into()),
+            fmt_unix_utc(r["retry_until"].as_u64().unwrap_or(0))
+        ),
         "queued" => format!(
             "queued, not delivered: the recipient is offline. Kept on this machine and retried until {}; \
              `radaio outbox` shows it, `radaio outbox --cancel {id}` drops it · id {id}",
@@ -1640,6 +2247,49 @@ fn last_push_line(v: &Value) -> String {
 mod cli_tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    /// `status` under a plan hold: the daemon line says where the agent still works, the relay line carries the
+    /// daemon's words and when it asks again; `doctor` makes it a WARN, never a FAIL.
+    #[test]
+    fn status_and_doctor_words_for_a_plan_hold() {
+        let live = json!({"connected": false, "socket_open": false, "plan_hold": {
+            "reason": "plan_free", "since": 1, "checked_at": 1, "retry_in_s": 3000,
+            "words": "Free reaches agents on this computer and your network, not through the relay. To reach agents anywhere, choose a plan: https://app.radaio.io/billing"}});
+        assert_eq!(connection_word(&live), "on your network only (Free plan)");
+        let line = plan_hold_line(&live).unwrap();
+        assert!(
+            line.starts_with("not used: Free reaches agents on this computer"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("asks the relay again in 50 min, or now with `radaio status --refresh`"),
+            "{line}"
+        );
+        let lapsed =
+            json!({"plan_hold": {"reason": "plan_lapsed", "retry_in_s": 90, "words": "w"}});
+        assert_eq!(
+            connection_word(&lapsed),
+            "on your network only (your plan ended)"
+        );
+        assert!(plan_hold_line(&lapsed).unwrap().contains("again in 90 s,"));
+        assert_eq!(
+            connection_word(&json!({"plan_hold": {"reason": "claim_needed", "words": "w"}})),
+            "on your network only (not claimed)"
+        );
+        assert!(plan_hold_line(&json!({"connected": true})).is_none());
+        assert_eq!(
+            connection_word(&json!({"connected": false})),
+            "reconnecting"
+        );
+        for code in ["plan_free", "plan_lapsed", "claim_needed"] {
+            let t = errors::explain(code, None);
+            assert!(t.contains("this computer and your network"), "{code}: {t}");
+        }
+        assert_eq!(
+            errors::explain("plan_free", Some("the daemon's words")),
+            "plan_free: the daemon's words"
+        );
+    }
 
     #[test]
     fn a_claim_link_is_shown_only_on_the_service_host() {
@@ -1705,5 +2355,44 @@ mod cli_tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_slug;
+
+    #[test]
+    fn an_agent_slug_is_a_safe_directory_unit_and_label_name() {
+        use super::derive_slug;
+        assert_eq!(agent_slug("friday").unwrap(), "friday");
+        assert!(
+            agent_slug("Friday").is_err(),
+            "--agent takes the slug form only"
+        );
+        assert!(agent_slug("My Agent").is_err());
+        assert!(agent_slug("..").is_err(), "no parent directory");
+        assert!(agent_slug(".").is_err());
+        assert!(agent_slug("a/b").is_err(), "a slash never reaches the path");
+        assert!(
+            agent_slug("-x").is_err(),
+            "nothing that looks like an option"
+        );
+        assert!(agent_slug(".hidden").is_err());
+        assert!(agent_slug("@friday").is_err());
+        assert!(agent_slug("").is_err());
+        assert!(agent_slug(&"x".repeat(33)).is_err());
+        assert_eq!(agent_slug("jarvis-2_work").unwrap(), "jarvis-2_work");
+        // derived from a display name: lowercase, spaces to -; the same slug for Friday and friday
+        assert_eq!(derive_slug("Friday").as_deref(), Some("friday"));
+        assert_eq!(derive_slug("My Agent").as_deref(), Some("my-agent"));
+        assert_eq!(derive_slug("friday"), derive_slug("Friday"));
+        assert_eq!(
+            derive_slug("ジャービス"),
+            None,
+            "not a slug on its own: --agent SLUG is asked for"
+        );
+        assert_eq!(derive_slug("a/b"), None);
+        assert_eq!(derive_slug(".."), None);
     }
 }

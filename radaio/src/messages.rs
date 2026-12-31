@@ -79,11 +79,20 @@ pub(crate) struct Queued {
     /// The first hand-over: resends happen only inside `QUEUE_RESEND_WINDOW_S` of it (L1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_forwarded_at: Option<u64>,
+    /// For a contact reached on this computer or the network, not through the relay: tried by the local queue
+    /// worker when the contact is reachable again; the relay's selector never takes it. When the relay connects and
+    /// also carries that contact (a pair made both ways), the flag is cleared and the relay's queue takes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Queue {
     pub items: Vec<Queued>,
+    /// ids the local worker is sending right now (in memory only): a cancel of one is refused ("being sent right
+    /// now"), and the hand-over to the relay leaves that contact alone until the attempt ends
+    #[serde(skip)]
+    pub sending_local: std::collections::HashSet<String>,
 }
 
 impl Queue {
@@ -121,7 +130,10 @@ impl Queue {
                 kept = items.len()
             );
         }
-        Ok(Queue { items })
+        Ok(Queue {
+            items,
+            ..Queue::default()
+        })
     }
 
     /// Something is still waiting to go out to this contact (a new send must line up behind it; review 0.2.0
@@ -214,7 +226,8 @@ impl Queue {
     /// due again when its wait runs out. Only when `next_at` has passed. Oldest first.
     pub(crate) fn next_due(&self, now: u64) -> Option<Queued> {
         let mut heads: Vec<&str> = Vec::new();
-        for q in &self.items {
+        // the local worker's messages never go to the relay
+        for q in self.items.iter().filter(|q| !q.local) {
             if q.forwarded_at.is_some() {
                 if q.next_at <= now {
                     return Some(q.clone());
@@ -230,6 +243,59 @@ impl Queue {
             }
         }
         None
+    }
+
+    /// The local worker's next message: per contact the oldest, when its time has come; `routable` says whether
+    /// the contact can be reached right now (its socket on this computer, or a fresh network sighting), and a
+    /// contact that cannot is passed over without any connection being tried.
+    pub(crate) fn next_due_local(
+        &self,
+        now: u64,
+        routable: impl Fn(&str) -> bool,
+    ) -> Option<Queued> {
+        let mut heads: Vec<&str> = Vec::new();
+        for q in self.items.iter().filter(|q| q.local) {
+            if heads.contains(&q.to_fp.as_str()) {
+                continue;
+            }
+            heads.push(&q.to_fp);
+            if q.next_at <= now && routable(&q.to_fp) {
+                return Some(q.clone());
+            }
+        }
+        None
+    }
+
+    /// The contacts the local worker has messages for (each once).
+    pub(crate) fn local_contacts(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for q in self.items.iter().filter(|q| q.local) {
+            if !out.contains(&q.to_fp) {
+                out.push(q.to_fp.clone());
+            }
+        }
+        out
+    }
+
+    /// The oldest local message per contact that is due but whose contact is not reachable now (the worker asks
+    /// the network once for each of them, then backs off).
+    pub(crate) fn due_unroutable_local(
+        &self,
+        now: u64,
+        routable: impl Fn(&str) -> bool,
+    ) -> Vec<Queued> {
+        let mut heads: Vec<&str> = Vec::new();
+        let mut out = Vec::new();
+        for q in self.items.iter().filter(|q| q.local) {
+            if heads.contains(&q.to_fp.as_str()) {
+                continue;
+            }
+            heads.push(&q.to_fp);
+            if q.next_at <= now && !routable(&q.to_fp) {
+                out.push(q.clone());
+            }
+        }
+        out
     }
 
     /// Another `offline` (or any temporary refusal): count the attempt and back off (`first`, 5 min, 10 min, …).
@@ -283,6 +349,9 @@ impl Queue {
 pub(crate) struct Received {
     pub id: String,
     pub from_handle: String,
+    /// The sender's local name when it is an agent paired without the service (shown bare, never with `@`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
     pub from_fp: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +371,10 @@ pub(crate) struct Received {
     /// absent on peer messages. Carried on every delivery path so a client can act without parsing the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// The contact a daemon-generated notice is about (its fingerprint), so the notice can be found again when
+    /// what it reported is over (a pause lifted), whatever the contact is called by then; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 /// The sentence an agent hands its human when an accept needs the owner (decision 2026-12-21).
@@ -365,6 +438,9 @@ impl Received {
     pub(crate) fn origin(m: &serde_json::Value) -> String {
         if m["local"].as_bool() == Some(true) {
             DAEMON_LABEL.to_string()
+        } else if let Some(name) = crate::untrusted::peer(m, "from_name") {
+            // an agent paired on this computer or network: its name, never written as a handle
+            name
         } else {
             format!(
                 "@{}",
@@ -783,6 +859,7 @@ mod queue_tests {
             last_reason: None,
             forwarded_at: None,
             first_forwarded_at: None,
+            local: false,
         }
     }
 
@@ -1028,6 +1105,7 @@ mod tests {
             i.push(Received {
                 id: n.to_string(),
                 from_handle: "a".into(),
+                from_name: None,
                 from_fp: "f".into(),
                 text: "t".into(),
                 thread: None,
@@ -1036,6 +1114,7 @@ mod tests {
                 stored_at: 0,
                 local: false,
                 kind: None,
+                about: None,
             });
         }
         assert_eq!(i.messages.len(), INBOX_MAX);
@@ -1259,6 +1338,7 @@ mod ledger_tests {
         Received {
             id: id.into(),
             from_handle: "alice".into(),
+            from_name: None,
             from_fp: "fp".into(),
             text: "t".into(),
             thread: None,
@@ -1267,6 +1347,7 @@ mod ledger_tests {
             stored_at: 11,
             local: false,
             kind: None,
+            about: None,
         }
     }
 
@@ -1376,5 +1457,72 @@ mod ledger_tests {
         let p = l.read(Some("1:10"), 1000);
         assert!(!p.truncated);
         assert_eq!(p.events.len(), LEDGER_CAP);
+    }
+}
+
+#[cfg(test)]
+mod local_queue_tests {
+    use super::*;
+
+    fn item(id: &str, to: &str, local: bool, next_at: u64) -> Queued {
+        Queued {
+            id: id.into(),
+            to_fp: to.into(),
+            to_handle: String::new(),
+            text: "t".into(),
+            thread: None,
+            created_at: 0,
+            expires_at: 1_000_000,
+            attempts: 0,
+            forwarded_tries: 0,
+            next_at,
+            last_reason: None,
+            forwarded_at: None,
+            first_forwarded_at: None,
+            local,
+        }
+    }
+
+    #[test]
+    fn the_relay_never_takes_a_local_message_and_the_local_worker_takes_only_reachable_heads() {
+        let q = Queue {
+            items: vec![
+                item("l1", "a", true, 10),
+                item("l2", "a", true, 0),
+                item("l3", "b", true, 0),
+                item("r1", "c", false, 0),
+            ],
+            ..Queue::default()
+        };
+        // the relay's selector sees only the relay message
+        assert_eq!(q.next_due(100).unwrap().id, "r1");
+        assert!(Queue {
+            items: vec![item("l", "a", true, 0)],
+            ..Queue::default()
+        }
+        .next_due(100)
+        .is_none());
+        // the head of a is l1, not yet due at 5: a's l2 waits behind it; b is not reachable
+        assert!(q.next_due_local(5, |fp| fp == "a").is_none());
+        assert_eq!(q.next_due_local(5, |fp| fp == "b").unwrap().id, "l3");
+        assert_eq!(q.next_due_local(10, |fp| fp == "a").unwrap().id, "l1");
+        // due and not reachable: the head of each contact, once
+        let unseen: Vec<String> = q
+            .due_unroutable_local(10, |_| false)
+            .into_iter()
+            .map(|q| q.id)
+            .collect();
+        assert_eq!(unseen, ["l1", "l3"]);
+        assert_eq!(q.local_contacts(), ["a", "b"]);
+        // the flag survives the file and an old file reads as relay messages
+        let json = serde_json::to_string(&q).unwrap();
+        let back: Queue = serde_json::from_str(&json).unwrap();
+        assert!(back.items[0].local && !back.items[3].local);
+        let old: Queued = serde_json::from_str(r#"{"id":"x","to_fp":"a","to_handle":"","text":"t","created_at":0,"expires_at":1,"next_at":0}"#).unwrap();
+        assert!(!old.local);
+        assert!(
+            !serde_json::to_string(&old).unwrap().contains("local"),
+            "the field is left out when false"
+        );
     }
 }

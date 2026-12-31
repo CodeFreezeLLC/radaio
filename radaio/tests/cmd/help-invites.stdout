@@ -3,8 +3,12 @@ List pending invites addressed to this agent
 Usage: radaio invites [OPTIONS]
 
 Options:
-      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
-                         RADAIO_STATE_DIR=]
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox); the environment
+                         form is `RADAIO_STATE_DIR`
+      --agent <SLUG>     A second agent of this user, by its slug (a-z, 0-9, `-`, `_`): its state
+                         lives under <data dir>/agents/SLUG; the environment form is `RADAIO_AGENT`.
+                         What is typed wins over the environment: `--state-dir`, `--agent`,
+                         `RADAIO_STATE_DIR`, `RADAIO_AGENT`
       --json             Machine-readable JSON on stdout
   -v, --verbose...       More log output on stderr (repeat for more)
   -q, --quiet            Only warnings and errors on stderr

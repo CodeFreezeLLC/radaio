@@ -92,11 +92,18 @@ pub(crate) async fn start_accept(
         let mut c = lock(&d.contacts);
         c.upsert(Contact {
             handle: view.from_handle.clone(),
+            name: String::new(),
+            machine: String::new(),
+            via: String::new(),
+            name_set_by_owner: false,
+            claimed_name: String::new(),
             fp: view.from_fp.clone(),
             identity_key: identity_b64(&view.identity_key),
             cert: view.cert.clone(),
             grant_from_peer: None,
             grant_to_peer: Some(grant.clone()),
+            local_grant_from_peer: None,
+            local_grant_to_peer: None,
             denied_grants: Vec::new(),
             rekey_pending: None,
             rekeyed_at: None,

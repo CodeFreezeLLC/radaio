@@ -34,19 +34,58 @@ pub(crate) fn manager() -> Manager {
     }
 }
 
+/// The agent a state directory belongs to when it is one of `<data dir>/agents/NAME` (`radaio --agent NAME`);
+/// `None` for the default agent, whose unit keeps the 0.3.0 names so an installed service upgrades untouched.
+pub(crate) fn agent_of(dir: &Path) -> Option<String> {
+    let parent = dir.parent()?;
+    if parent.file_name()?.to_str()? != "agents" {
+        return None;
+    }
+    let name = dir.file_name()?.to_str()?;
+    Some(unit_word(name))
+}
+
+/// A name as it may appear in a unit name or a launchd label: lowercase letters, digits and `-`, nothing else,
+/// at most 32 characters.
+pub(crate) fn unit_word(name: &str) -> String {
+    let w: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(32)
+        .collect();
+    let w = w.trim_matches('-').to_string();
+    if w.is_empty() {
+        "agent".into()
+    } else {
+        w
+    }
+}
+
+/// The systemd unit name and the launchd label for the agent in `dir`: `radaio.service` / `io.radaio.daemon` for
+/// the default agent, `radaio-NAME.service` / `io.radaio.NAME` for `--agent NAME`, so each agent has its own unit
+/// and all of them run after a reboot.
+pub(crate) fn unit_names(dir: &Path) -> (String, String) {
+    match agent_of(dir) {
+        Some(a) => (format!("radaio-{a}.service"), format!("io.radaio.{a}")),
+        None => (UNIT_NAME.to_string(), LAUNCHD_LABEL.to_string()),
+    }
+}
+
 /// Where the unit lives for this user.
-pub(crate) fn unit_path() -> Result<PathBuf> {
+pub(crate) fn unit_path(dir: &Path) -> Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))?;
+    let (unit, label) = unit_names(dir);
     Ok(match manager() {
         Manager::Systemd => dirs::config_dir()
             .unwrap_or_else(|| home.join(".config"))
             .join("systemd")
             .join("user")
-            .join(UNIT_NAME),
+            .join(unit),
         Manager::Launchd => home
             .join("Library")
             .join("LaunchAgents")
-            .join(format!("{LAUNCHD_LABEL}.plist")),
+            .join(format!("{label}.plist")),
         Manager::None => bail!("background service is not supported on this platform yet"),
     })
 }
@@ -98,6 +137,10 @@ pub(crate) fn unit_text(binary: &Path, state_dir: &Path) -> Result<String> {
     let bin = binary
         .to_str()
         .ok_or_else(|| anyhow!("binary path is not UTF-8"))?;
+    let (_, label) = unit_names(state_dir);
+    let which = agent_of(state_dir)
+        .map(|a| format!(" ({a})"))
+        .unwrap_or_default();
     let dir = state_dir
         .to_str()
         .ok_or_else(|| anyhow!("state directory path is not UTF-8"))?;
@@ -106,7 +149,7 @@ pub(crate) fn unit_text(binary: &Path, state_dir: &Path) -> Result<String> {
             let exec = systemd_quote(bin)?;
             let env = systemd_quote(&format!("RADAIO_STATE_DIR={dir}"))?;
             format!(
-                "[Unit]\nDescription=Radaio agent daemon\nDocumentation=https://radaio.io\nAfter=network-online.target\n\
+                "[Unit]\nDescription=Radaio agent daemon{which}\nDocumentation=https://radaio.io\nAfter=network-online.target\n\
                  Wants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec} run --service\n\
                  Environment={env}\nRestart=on-failure\nRestartSec=5\nKillSignal=SIGINT\n\
                  TimeoutStopSec=15\n\n[Install]\nWantedBy=default.target\n"
@@ -118,7 +161,7 @@ pub(crate) fn unit_text(binary: &Path, state_dir: &Path) -> Result<String> {
             format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
                  \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
-                 \t<key>Label</key><string>{LAUNCHD_LABEL}</string>\n\
+                 \t<key>Label</key><string>{label}</string>\n\
                  \t<key>ProgramArguments</key><array><string>{bin}</string><string>run</string><string>--service</string></array>\n\
                  \t<key>EnvironmentVariables</key><dict><key>RADAIO_STATE_DIR</key><string>{dir}</string></dict>\n\
                  \t<key>RunAtLoad</key><true/>\n\t<key>KeepAlive</key><true/>\n\
@@ -394,7 +437,8 @@ pub(crate) fn install_with(
     if linger() == Some(false) {
         warnings.push(linger_hint());
     }
-    let path = unit_path()?;
+    let path = unit_path(dir.root())?;
+    let (unit, label) = unit_names(dir.root());
     let text = unit_text(binary, dir.root())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -415,29 +459,26 @@ pub(crate) fn install_with(
     match manager() {
         Manager::Systemd => {
             check(systemctl(&["daemon-reload"])?)?;
-            check(systemctl(&["enable", "--now", UNIT_NAME])?)?;
+            check(systemctl(&["enable", "--now", &unit])?)?;
             // re-running after an upgrade: the unit is enabled already, so make the running daemon pick up the
             // new binary (a restart, never a second instance)
-            let (active, _) = systemctl(&["is-active", UNIT_NAME])?;
+            let (active, _) = systemctl(&["is-active", &unit])?;
             if active {
-                check(systemctl(&["restart", UNIT_NAME])?)?;
+                check(systemctl(&["restart", &unit])?)?;
             }
         }
         Manager::Launchd => {
             let domain = format!("gui/{}", uid());
             let p = path.to_string_lossy().to_string();
             // bootout is a no-op error when nothing is loaded; bootstrap loads and starts
-            let _ = sh(
-                "launchctl",
-                &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")],
-            );
+            let _ = sh("launchctl", &["bootout", &format!("{domain}/{label}")]);
             check(sh("launchctl", &["bootstrap", &domain, &p])?)?;
         }
         Manager::None => unreachable!(),
     }
     // the manager starts the agent asynchronously; give it a moment so the status we print is the real one
     for _ in 0..20 {
-        if status()["active"].as_bool() == Some(true) {
+        if status(dir.root())["active"].as_bool() == Some(true) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -451,21 +492,29 @@ pub(crate) fn install_with(
 /// one unit an OS user has (2026-12-21: a verifier's cleanup `uninstall --purge` with a throwaway state dir took
 /// down another agent's service on the same account).
 pub(crate) fn unit_belongs_to(dir: &StateDir) -> Result<()> {
-    let path = unit_path()?;
+    let path = unit_path(dir.root())?;
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(());
     };
     let Some(other) = state_dir_of_unit(&text) else {
         return Ok(());
     };
-    let same = std::fs::canonicalize(&other).unwrap_or(other.clone())
-        == std::fs::canonicalize(dir.root()).unwrap_or_else(|_| dir.root().to_path_buf());
+    // both sides canonical; when either cannot be resolved (a path that is gone) they count as DIFFERENT: on doubt
+    // the guard refuses, so a missing directory never lets one agent take over another's unit
+    let same = match (
+        std::fs::canonicalize(&other),
+        std::fs::canonicalize(dir.root()),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
     if same {
         Ok(())
     } else {
+        let (unit, _) = unit_names(dir.root());
         bail!(
-            "this account's background service runs the agent in {}, not {}; one service per OS user. \
-             Use that agent's RADAIO_STATE_DIR, or pass --replace to take the service over on purpose",
+            "the unit {unit} runs the agent in {}, not {}; one unit per agent. Use that agent's state directory \
+             (its --agent name or RADAIO_STATE_DIR), or pass --replace to take the unit over on purpose",
             other.display(),
             dir.root().display()
         )
@@ -478,11 +527,12 @@ pub(crate) fn uninstall_with(dir: &StateDir, purge: bool, replace: bool) -> Resu
     if !replace {
         unit_belongs_to(dir)?;
     }
-    let path = unit_path()?;
+    let (unit, label) = unit_names(dir.root());
+    let path = unit_path(dir.root())?;
     match manager() {
         Manager::Systemd => {
             if manager_available().is_ok() {
-                let _ = systemctl(&["disable", "--now", UNIT_NAME]);
+                let _ = systemctl(&["disable", "--now", &unit]);
             }
             if path.exists() {
                 std::fs::remove_file(&path)
@@ -493,10 +543,7 @@ pub(crate) fn uninstall_with(dir: &StateDir, purge: bool, replace: bool) -> Resu
             }
         }
         Manager::Launchd => {
-            let _ = sh(
-                "launchctl",
-                &["bootout", &format!("gui/{}/{LAUNCHD_LABEL}", uid())],
-            );
+            let _ = sh("launchctl", &["bootout", &format!("gui/{}/{label}", uid())]);
             if path.exists() {
                 std::fs::remove_file(&path)
                     .with_context(|| format!("removing {}", path.display()))?;
@@ -511,25 +558,27 @@ pub(crate) fn uninstall_with(dir: &StateDir, purge: bool, replace: bool) -> Resu
     Ok(path)
 }
 
-pub(crate) fn start_stop(start: bool) -> Result<()> {
+pub(crate) fn start_stop(dir: &Path, start: bool) -> Result<()> {
+    let (unit, label) = unit_names(dir);
     match manager() {
         Manager::Systemd => {
             manager_available()?;
-            check(systemctl(&[
-                if start { "start" } else { "stop" },
-                UNIT_NAME,
-            ])?)
+            check(systemctl(&[if start { "start" } else { "stop" }, &unit])?)
         }
         Manager::Launchd => {
-            let target = format!("gui/{}/{LAUNCHD_LABEL}", uid());
-            check(sh(
-                "launchctl",
-                &[
-                    if start { "kickstart" } else { "kill" },
-                    if start { "-k" } else { "SIGINT" },
-                    &target,
-                ],
-            )?)
+            // KeepAlive brings a killed job back within seconds, so a stop is a bootout (the job stays out until
+            // `service start` or the next login) and a start is a bootstrap of the plist, then a kickstart in
+            // case it was loaded already
+            let domain = format!("gui/{}", uid());
+            let target = format!("{domain}/{label}");
+            if start {
+                let plist = unit_path(dir)?;
+                let p = plist.to_string_lossy().to_string();
+                let _ = sh("launchctl", &["bootstrap", &domain, &p]);
+                check(sh("launchctl", &["kickstart", "-k", &target])?)
+            } else {
+                check(sh("launchctl", &["bootout", &target])?)
+            }
         }
         Manager::None => bail!("background service is not supported on this platform yet"),
     }
@@ -537,8 +586,9 @@ pub(crate) fn start_stop(start: bool) -> Result<()> {
 
 /// `installed`, `enabled`, `active` as the manager reports them (all false when no manager is reachable), plus
 /// `manager_reachable` (the user manager really answers), `user_manager` (its state word) and `linger`.
-pub(crate) fn status() -> Value {
-    let path = unit_path().ok();
+pub(crate) fn status(dir: &Path) -> Value {
+    let (unit, label) = unit_names(dir);
+    let path = unit_path(dir).ok();
     let installed = path.as_ref().is_some_and(|p| p.exists());
     let um = match manager() {
         Manager::Systemd => Some(user_manager()),
@@ -550,15 +600,12 @@ pub(crate) fn status() -> Value {
     );
     let (enabled, active) = match manager() {
         Manager::Systemd if reachable => (
-            systemctl(&["is-enabled", UNIT_NAME]).is_ok_and(|(ok, _)| ok),
-            systemctl(&["is-active", UNIT_NAME]).is_ok_and(|(ok, _)| ok),
+            systemctl(&["is-enabled", &unit]).is_ok_and(|(ok, _)| ok),
+            systemctl(&["is-active", &unit]).is_ok_and(|(ok, _)| ok),
         ),
         Manager::Launchd => {
-            let (ok, text) = sh(
-                "launchctl",
-                &["print", &format!("gui/{}/{LAUNCHD_LABEL}", uid())],
-            )
-            .unwrap_or((false, String::new()));
+            let (ok, text) = sh("launchctl", &["print", &format!("gui/{}/{label}", uid())])
+                .unwrap_or((false, String::new()));
             (ok, ok && text.contains("state = running"))
         }
         _ => (false, false),
@@ -637,6 +684,15 @@ pub(crate) fn doctor(dir: &StateDir) -> Value {
         ),
     }
     match state::load_agent(dir) {
+        Ok(a) if a.service_url.is_empty() => push(
+            "registration",
+            true,
+            format!(
+                "none: set up as {:?} with no account (this computer, your tailnet, local networks you turned on) · delivery {}",
+                a.name,
+                a.push_delivery.as_str()
+            ),
+        ),
         Ok(a) => push(
             "registration",
             true,
@@ -654,7 +710,7 @@ pub(crate) fn doctor(dir: &StateDir) -> Value {
                 .into(),
         ),
     }
-    let svc = status();
+    let svc = status(dir.root());
     // A daemon running without a unit (a container, `radaio run` under the user's own supervisor) is a working
     // setup, not a failure: an agent reads FAIL as broken (first-run walkthrough, 2026-12-21)
     let running_without_unit =
@@ -713,13 +769,19 @@ pub(crate) fn doctor(dir: &StateDir) -> Value {
     match local::call(dir, json!({"cmd": "status"})) {
         Ok(live) => {
             let connected = live["connected"].as_bool() == Some(true);
+            let held = live["plan_hold"].is_object();
+            let local_only = live["local_only"].as_bool() == Some(true);
             push(
                 "daemon",
                 true,
                 format!(
                     "running, {} · {} contacts · {} unread",
-                    if connected {
+                    if local_only {
+                        "local only (no account)"
+                    } else if connected {
                         "connected to the relay"
+                    } else if held {
+                        "on your network only"
                     } else {
                         "reconnecting"
                     },
@@ -727,15 +789,31 @@ pub(crate) fn doctor(dir: &StateDir) -> Value {
                     live["unread"]
                 ),
             );
-            push(
-                "relay",
-                connected,
-                if connected {
-                    "connected".into()
-                } else {
-                    "not connected (reconnecting)".into()
-                },
-            );
+            // an agent with no account uses no relay: that is the setup, all ok
+            if local_only {
+                push(
+                    "relay",
+                    true,
+                    "not used (no account): messages stay on this computer, your tailnet and the local networks you turned on".into(),
+                );
+            } else if held {
+                checks.push(json!({
+                    "check": "relay",
+                    "ok": true,
+                    "warn": true,
+                    "detail": crate::cli::plan_hold_line(&live).unwrap_or_default(),
+                }));
+            } else {
+                push(
+                    "relay",
+                    connected,
+                    if connected {
+                        "connected".into()
+                    } else {
+                        "not connected (reconnecting)".into()
+                    },
+                );
+            }
             // push is never a FAIL (polling is a working setup) but it is a WARN when nothing wakes the agent or
             // the last webhook delivery was rejected or failed (review 2026-12-22)
             let last = &live["hook"]["last_delivery"];

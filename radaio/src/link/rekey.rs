@@ -48,10 +48,11 @@ pub(crate) fn apply_rekey(
     let peer_ek_before = ek_fingerprint_of_cert(d, &contact.cert, now);
     let my_ek_before = my_ek_fingerprint(d);
     let my_cert = d.rotate_cert()?;
+    // the new grant keeps the scope of the one it replaces: a rekey never widens a local pair to the relay
     let my_grant = issue_contact(
         &d.key,
         from,
-        Scope::Send,
+        grant_scope(contact.grant_to_peer.as_deref(), now).ok_or(LinkError::BadGrant)?,
         vec![Cap::Chat],
         now,
         CONTACT_ISSUE_S,
@@ -154,17 +155,34 @@ pub(crate) fn check_rekey_material(
     now: u64,
 ) -> Result<Vec<u8>, LinkError> {
     let me = d.key.fingerprint();
-    verify_contact(&b.grant, Some(from), Some(&me), now).map_err(|_| LinkError::BadGrant)?;
-    let cert = verify_cert(&b.cert, &d.ca, now).map_err(|_| LinkError::BadCert)?;
-    if cert.claims.sub != *from {
-        return Err(LinkError::CertSubject);
+    let g =
+        verify_contact(&b.grant, Some(from), Some(&me), now).map_err(|_| LinkError::BadGrant)?;
+    // the peer's new grant must keep the scope of the one it replaces: a local pair stays local
+    if Some(g.claims.scope) != grant_scope(contact.grant_from_peer.as_deref(), now) {
+        return Err(LinkError::BadGrant);
     }
-    if let Ok(held) = verify_cert(&contact.cert, &d.ca, now) {
-        if cert.claims.iat < held.claims.iat {
-            return Err(LinkError::OlderCert);
+    // a CA cert as a rule; a pair paired on this computer or network holds local certificates instead
+    let (ek, iat) = if let Ok(c) = verify_cert(&b.cert, &lock(&d.ca), now) {
+        if c.claims.sub != *from {
+            return Err(LinkError::CertSubject);
         }
+        (c.claims.ek.as_bytes().to_vec(), c.claims.iat)
+    } else {
+        let c = radaio_core::token::verify_local_cert(&b.cert, Some(from), now)
+            .map_err(|_| LinkError::BadCert)?;
+        (c.claims.ek.as_bytes().to_vec(), c.claims.iat)
+    };
+    let held_iat = verify_cert(&contact.cert, &lock(&d.ca), now)
+        .map(|h| h.claims.iat)
+        .or_else(|_| {
+            radaio_core::token::verify_local_cert(&contact.cert, Some(from), now)
+                .map(|h| h.claims.iat)
+        })
+        .ok();
+    if held_iat.is_some_and(|h| iat < h) {
+        return Err(LinkError::OlderCert);
     }
-    Ok(cert.claims.ek.as_bytes().to_vec())
+    Ok(ek)
 }
 
 /// Short fingerprint of an encryption key (first 10 base32 chars of its SHA-256), for the owner-visible rekey log.
@@ -173,7 +191,7 @@ pub(crate) fn ek_fingerprint(ek: &[u8]) -> String {
 }
 
 pub(crate) fn ek_fingerprint_of_cert(d: &Daemon, cert: &str, now: u64) -> String {
-    verify_cert(cert, &d.ca, now)
+    verify_cert(cert, &lock(&d.ca), now)
         .map_or_else(|_| "?".into(), |c| ek_fingerprint(c.claims.ek.as_bytes()))
 }
 
@@ -238,7 +256,7 @@ pub(crate) async fn start_rekey(
     let my_grant = issue_contact(
         &d.key,
         &to_fp,
-        Scope::Send,
+        grant_scope(contact.grant_to_peer.as_deref(), now).ok_or(LinkError::BadGrant)?,
         vec![Cap::Chat],
         now,
         CONTACT_ISSUE_S,
@@ -276,4 +294,25 @@ pub(crate) async fn start_rekey(
         },
         since: Instant::now(),
     })
+}
+
+/// The scope of a grant we hold (`send` for a relay contact, `local` for one paired on this computer or network),
+/// read from the signed claims whether or not the grant is still within its window; `None` when there is no grant
+/// or it does not verify at all (a bad signature), so a lapsed grant cannot default to the wider scope.
+pub(crate) fn grant_scope(grant: Option<&str>, now: u64) -> Option<Scope> {
+    let g = grant?;
+    match verify_contact(g, None, None, now) {
+        Ok(v) => Some(v.claims.scope),
+        // expired or not yet valid: the claims are still the signed claims; only the window failed. This arm relies
+        // on `verify_contact` checking the signature before the window (a `Time` error is reached only after the
+        // signature verified over these same bytes); the plain JSON read below is not a verification and must not
+        // be reused for a token that did not go through `verify_contact` first.
+        Err(radaio_core::token::TokenError::Time(_)) => {
+            let payload = g.split('.').next()?;
+            let bytes = radaio_core::encoding::b64_decode(payload)?;
+            let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            serde_json::from_value(claims.get("scope")?.clone()).ok()
+        }
+        Err(_) => None,
+    }
 }

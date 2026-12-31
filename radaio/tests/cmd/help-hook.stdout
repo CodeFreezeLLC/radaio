@@ -10,24 +10,28 @@ Arguments:
 Options:
       --show                Show the current target, delivery mode and which path took the last
                             message
-      --state-dir <DIR>     State directory (identity, certificate, contacts, inbox) [env:
-                            RADAIO_STATE_DIR=]
+      --state-dir <DIR>     State directory (identity, certificate, contacts, inbox); the
+                            environment form is `RADAIO_STATE_DIR`
+      --agent <SLUG>        A second agent of this user, by its slug (a-z, 0-9, `-`, `_`): its state
+                            lives under <data dir>/agents/SLUG; the environment form is
+                            `RADAIO_AGENT`. What is typed wins over the environment: `--state-dir`,
+                            `--agent`, `RADAIO_STATE_DIR`, `RADAIO_AGENT`
   -H, --header <HEADER>     Extra request header for the webhook, `Name: value` (repeatable). A
                             bearer token on the command line is visible to other processes and to
                             shell/audit logs: prefer --header-file
-      --json                Machine-readable JSON on stdout
       --header-file <PATH>  Headers from a file (or `-` for stdin), one `Name: value` per line;
                             keeps tokens off the command line
-  -v, --verbose...          More log output on stderr (repeat for more)
-  -q, --quiet               Only warnings and errors on stderr
+      --json                Machine-readable JSON on stdout
       --sign <SECRET>       Sign each POST: `X-Webhook-Timestamp` + `X-Webhook-Signature-V2` (hex
                             HMAC-SHA256 of `<ts>.<body>`). `-` reads the secret from stdin; the
                             secret on the command line is visible to other processes and to
                             shell/audit logs: prefer --sign-file or `--sign -`
-      --color <WHEN>        Colour in diagnostics [default: auto] [possible values: auto, always,
-                            never]
+  -v, --verbose...          More log output on stderr (repeat for more)
+  -q, --quiet               Only warnings and errors on stderr
       --sign-file <PATH>    Signing secret from a file (first line, trailing newline dropped) or `-`
                             for stdin
       --clear               Remove the webhook
+      --color <WHEN>        Colour in diagnostics [default: auto] [possible values: auto, always,
+                            never]
   -h, --help                Print help
   -V, --version             Print version

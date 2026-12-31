@@ -38,8 +38,12 @@ pub(crate) async fn start_send(
     }
     let now = now_unix();
     // an expired grant can never be delivered: say so instead of queueing it as "offline" (review 0.2.0 #13)
-    if verify_contact(&token, Some(&to_fp), Some(&d.key.fingerprint()), now).is_err() {
-        return Err(LinkError::GrantExpired);
+    let grant = verify_contact(&token, Some(&to_fp), Some(&d.key.fingerprint()), now)
+        .map_err(|_| LinkError::GrantExpired)?;
+    // a grant accepted on the box (scope local) is not consent to relay traffic: the relay would refuse it, and
+    // queueing it here would only retry the same refusal; the contact is reachable where it was paired
+    if grant.claims.scope == radaio_core::token::Scope::Local {
+        return Err(LinkError::LocalOnlyOffline);
     }
     if lock(&d.queue).has_for(&contact.fp) {
         let mut idb = [0u8; 16];
@@ -59,6 +63,7 @@ pub(crate) async fn start_send(
             last_reason: Some("behind_queued".into()),
             forwarded_at: None,
             first_forwarded_at: None,
+            local: false,
         };
         return match d.queue_behind(q, now) {
             Ok(exp) => Ok(SendStart::Answered(json!({
@@ -117,6 +122,12 @@ pub(crate) async fn send_presence(d: &Daemon, sink: &mut impl Wire) -> usize {
     let mut sent = 0;
     let mut lookups = 0;
     for c in contacts.into_iter().take(100) {
+        // a contact paired on this computer or network has no business with the relay: no presence, no lookup
+        if crate::link::rekey::grant_scope(c.grant_from_peer.as_deref(), now)
+            == Some(radaio_core::token::Scope::Local)
+        {
+            continue;
+        }
         if c.paused.is_some() {
             continue;
         }
@@ -402,75 +413,97 @@ pub(crate) async fn send_env_id(
 
 /// A relay-delivered `env`: contact → grant → open → replay → strict body → inbox + `delivered` receipt.
 /// Failures that the sender can act on become a `nack`; everything else is dropped and logged without content.
+/// What `handle_env` did with an envelope: the local listener answers the sender from this (the relay answers
+/// `forwarded` as soon as it handed the frame on; a local hop knows whether the message is actually in the inbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnvOutcome {
+    /// A message, in the inbox, durably.
+    Stored,
+    /// Seen before: nothing redelivered.
+    Duplicate,
+    /// A receipt, presence or rekey frame, applied.
+    Applied,
+    /// A `nack` went back to the sender (it will re-seal or give up).
+    Nacked(&'static str),
+    /// Dropped for the named reason; the sender was told nothing.
+    Dropped(&'static str),
+    /// The disk did not confirm the write: not in the inbox; the sender's retry is welcome.
+    StoreUnsure,
+}
+
 pub(crate) async fn handle_env(
     d: &Daemon,
     sink: &mut impl Wire,
     text: &str,
-) -> Result<(), LinkError> {
+) -> Result<EnvOutcome, LinkError> {
     let env: Envelope = if let Ok(e) = serde_json::from_str(text) {
         e
     } else {
         warn!(event = "env", result = "shape");
-        return Ok(());
+        return Ok(EnvOutcome::Dropped("shape"));
     };
     let now = now_unix();
     let me = d.key.fingerprint();
     let Some(contact) = lock(&d.contacts).find(&env.from).cloned() else {
         warn!(event = "env", result = "unknown_sender");
-        return Ok(());
+        return Ok(EnvOutcome::Dropped("unknown_sender"));
     };
     // a paused pair is refused on this side too, whatever the relay let through
     if contact.paused.is_some() {
-        warn!(event = "env", result = "paused_contact", from = %contact.handle);
-        return Ok(());
+        warn!(event = "env", result = "paused_contact", from = %contact.label());
+        return Ok(EnvOutcome::Dropped("paused_contact"));
     }
     // so is a pair the owner blocked on this machine, whatever state the contact entry is in. A block list that
     // cannot be read refuses new contacts only; a contact already held keeps receiving (the daemon promises that
     // only new contacts are refused until the file is repaired)
     let blocked = {
         let b = lock(&d.blocklist);
+        // by key, and by handle only for a relay contact: its handle is one the service vouched for; a contact
+        // paired on this computer or network has no handle, so for it this is a key-only check
         !b.unreadable && b.refuses(&contact.fp, &contact.handle)
     };
     if blocked {
-        warn!(event = "env", result = "blocked_contact", from = %contact.handle);
-        return Ok(());
+        warn!(event = "env", result = "blocked_contact", from = %contact.label());
+        return Ok(EnvOutcome::Dropped("blocked_contact"));
     }
     // our accept is out but their permission is not back: not a contact yet, nothing is taken from it (the
     // grant we signed is not consent to receive before the handshake is complete)
     if contact.provisional() {
-        warn!(event = "env", result = "provisional_contact", from = %contact.handle);
-        return Ok(());
+        warn!(event = "env", result = "provisional_contact", from = %contact.label());
+        return Ok(EnvOutcome::Dropped("provisional_contact"));
     }
     // The token must be MY grant to THEM (iss = me, sub = them). A grant I never issued is not consent.
     let Ok(grant) = verify_contact(&env.token, Some(&me), Some(&env.from), now) else {
-        warn!(event = "env", result = "bad_grant", from = %contact.handle);
-        return Ok(());
+        warn!(event = "env", result = "bad_grant", from = %contact.label());
+        return Ok(EnvOutcome::Dropped("bad_grant"));
     };
     // ...and not one a rekey retired: it still verifies, it is no longer consent.
     let token_jti = b64_encode(grant.claims.jti.as_bytes());
     if contact.grant_denied(&token_jti) {
-        warn!(event = "env", result = "denied_grant", from = %contact.handle);
-        return Ok(());
+        warn!(event = "env", result = "denied_grant", from = %contact.label());
+        return Ok(EnvOutcome::Dropped("denied_grant"));
     }
     let Some(ident) = Daemon::peer_identity(&contact) else {
         warn!(event = "env", result = "bad_contact");
-        return Ok(());
+        return Ok(EnvOutcome::Dropped("bad_contact"));
     };
     let secrets = d.enc_secrets(now);
     let keys: Vec<&EncSecret> = secrets.iter().collect();
     let body = match envelope::open(&me, &keys, &ident, &env, now) {
         Ok(b) => b,
         Err(OpenError::UnknownEkid) => {
-            info!(event = "env", result = "unknown_ekid", from = %contact.handle);
-            return sink.send_json(json!({"type": "nack", "id": b64_encode(&env.id.0), "to": env.from.to_string(), "reason": "unknown_ekid"})).await;
+            info!(event = "env", result = "unknown_ekid", from = %contact.label());
+            sink.send_json(json!({"type": "nack", "id": b64_encode(&env.id.0), "to": env.from.to_string(), "reason": "unknown_ekid"})).await?;
+            return Ok(EnvOutcome::Nacked("unknown_ekid"));
         }
         Err(OpenError::Ciphertext | OpenError::Signature | OpenError::Body) => {
-            warn!(event = "env", result = "bad_message", from = %contact.handle);
-            return sink.send_json(json!({"type": "nack", "id": b64_encode(&env.id.0), "to": env.from.to_string(), "reason": "bad_message"})).await;
+            warn!(event = "env", result = "bad_message", from = %contact.label());
+            sink.send_json(json!({"type": "nack", "id": b64_encode(&env.id.0), "to": env.from.to_string(), "reason": "bad_message"})).await?;
+            return Ok(EnvOutcome::Nacked("bad_message"));
         }
         Err(e) => {
-            warn!(event = "env", result = ?e, from = %contact.handle);
-            return Ok(());
+            warn!(event = "env", result = ?e, from = %contact.label());
+            return Ok(EnvOutcome::Dropped("open"));
         }
     };
     let hash: [u8; 32] = Sha256::digest(&body).into();
@@ -478,28 +511,29 @@ pub(crate) async fn handle_env(
     let seen = lock(&d.replay).check(&env.from, env.id.0, hash, now);
     match seen {
         Seen::Conflict => {
-            warn!(event = "env", result = "replay_conflict", from = %contact.handle);
-            return Ok(());
+            warn!(event = "env", result = "replay_conflict", from = %contact.label());
+            return Ok(EnvOutcome::Dropped("replay_conflict"));
         }
         Seen::Duplicate => {
             // Same message again: not redelivered; the receipt is re-sent only for receipt-eligible bodies, at most
             // three times, so a replayed receipt never earns a receipt and a replaying relay cannot make us chatter.
             let again = lock(&d.replay).allow_receipt_resend(&env.from, env.id.0);
             if again {
-                return send_receipt(d, sink, &contact, &env.from, "delivered", vec![id_b64]).await;
+                send_receipt(d, sink, &contact, &env.from, "delivered", vec![id_b64]).await?;
             }
-            return Ok(());
+            return Ok(EnvOutcome::Duplicate);
         }
         Seen::Fresh => {}
     }
     let Some(parsed) = messages::parse_body(&body) else {
-        warn!(event = "env", result = "bad_body", from = %contact.handle);
-        return Ok(());
+        warn!(event = "env", result = "bad_body", from = %contact.label());
+        return Ok(EnvOutcome::Dropped("bad_body"));
     };
     let until = env
         .ts
         .saturating_add(u64::from(env.ttl_s))
         .saturating_add(radaio_core::time::SKEW_S);
+    let mut env_outcome = EnvOutcome::Applied;
     match parsed {
         Body::Text(t) => {
             // Persist before effect: the message enters the inbox only once the disk says it is there, so an
@@ -509,6 +543,9 @@ pub(crate) async fn handle_env(
                 m.push(Received {
                     id: id_b64.clone(),
                     from_handle: contact.handle.clone(),
+                    // an agent paired without the service is shown by its name, never as a handle
+                    from_name: (contact.handle.is_empty() && !contact.name.is_empty())
+                        .then(|| contact.name.clone()),
                     from_fp: contact.fp.clone(),
                     text: normalize::text(&t.text, normalize::MAX_TEXT_CHARS),
                     thread: t
@@ -519,6 +556,7 @@ pub(crate) async fn handle_env(
                     stored_at: now,
                     local: false,
                     kind: None,
+                    about: None,
                 });
                 let outcome = m.save(&d.dir);
                 if !matches!(outcome, Ok(Outcome::Durable)) {
@@ -538,7 +576,7 @@ pub(crate) async fn handle_env(
                 if !matches!(persisted, Ok(Outcome::Durable)) {
                     warn!(event = "replay", result = "store_unsure");
                 }
-                info!(event = "message_received", from = %contact.handle);
+                info!(event = "message_received", from = %contact.label());
                 send_receipt(
                     d,
                     sink,
@@ -569,8 +607,10 @@ pub(crate) async fn handle_env(
                 }
                 d.wake_event_waiters();
                 send_read_receipts(d, sink, &consumed).await?;
+                env_outcome = EnvOutcome::Stored;
             } else {
                 warn!(event = "message_received", result = "store_unsure");
+                env_outcome = EnvOutcome::StoreUnsure;
             }
         }
         Body::Delivered(ids) => {
@@ -578,19 +618,19 @@ pub(crate) async fn handle_env(
             let n = lock(&d.outbox).receipt(&env.from, &ids, SentState::Delivered);
             // proof of delivery from the recipient itself: whatever was queued for it with these ids is done
             let q = d.queue_delivered(&env.from.to_string(), &ids);
-            info!(event = "delivered", from = %contact.handle, ids = n, dequeued = q);
+            info!(event = "delivered", from = %contact.label(), ids = n, dequeued = q);
         }
         Body::Read(ids) => {
             lock(&d.replay).insert(&env.from, env.id.0, hash, until, false);
             let n = lock(&d.outbox).receipt(&env.from, &ids, SentState::Read);
             let q = d.queue_delivered(&env.from.to_string(), &ids);
-            info!(event = "read", from = %contact.handle, ids = n, dequeued = q);
+            info!(event = "read", from = %contact.label(), ids = n, dequeued = q);
         }
         Body::Presence => {
             lock(&d.replay).insert(&env.from, env.id.0, hash, until, false);
             // the contact is online: retry what we hold for it, at most once a minute per contact
             let n = d.queue_nudge(&env.from.to_string(), now);
-            info!(event = "presence", result = "received", from = %contact.handle, nudged = n);
+            info!(event = "presence", result = "received", from = %contact.label(), nudged = n);
         }
         Body::Rekey(b) => {
             lock(&d.replay).insert(&env.from, env.id.0, hash, until, false);
@@ -605,25 +645,25 @@ pub(crate) async fn handle_env(
                         // sealed to THEIR new key under THEIR new grant: proves we hold both
                         send_env(d, sink, &c, &env.from, &peer_ek, &b.grant, body, true).await?;
                     }
-                    info!(event = "rekey", from = %contact.handle);
+                    info!(event = "rekey", from = %contact.label());
                     d.reconnect.store(true, Ordering::SeqCst);
                 }
-                Err(e) => warn!(event = "rekey", result = %e, from = %contact.handle),
+                Err(e) => warn!(event = "rekey", result = %e, from = %contact.label()),
             }
         }
         Body::RekeyAck(b) => {
             lock(&d.replay).insert(&env.from, env.id.0, hash, until, false);
             match apply_rekey_ack(d, &contact, &env.from, &b, &token_jti, now) {
                 Ok(()) => {
-                    info!(event = "rekey_ack", from = %contact.handle);
+                    info!(event = "rekey_ack", from = %contact.label());
                     *lock(&d.rekey_done) = Some((contact.fp.clone(), true));
                     d.reconnect.store(true, Ordering::SeqCst);
                 }
-                Err(e) => warn!(event = "rekey_ack", result = %e, from = %contact.handle),
+                Err(e) => warn!(event = "rekey_ack", result = %e, from = %contact.label()),
             }
         }
     }
-    Ok(())
+    Ok(env_outcome)
 }
 
 /// Best effort: a sealed receipt (`delivered` or `read`) back to the sender. Needs their grant to me; when the cert
@@ -643,6 +683,15 @@ pub(crate) async fn send_receipt(
         info!(event = "receipt", kind = %kind, result = "skipped");
         return Ok(());
     };
+    // a contact paired on this computer or the network has no business with the relay: its receipt goes over a
+    // local connection or not at all (never a relay frame, never a relay lookup with a local token)
+    if !sink.local()
+        && crate::link::rekey::grant_scope(Some(&token), now)
+            == Some(radaio_core::token::Scope::Local)
+    {
+        info!(event = "receipt", kind = %kind, result = "skipped_local_contact");
+        return Ok(());
+    }
     let Some(ek) = d.peer_ek(contact, now) else {
         info!(event = "receipt", kind = %kind, result = "lookup_first");
         return park_after_lookup(
@@ -720,7 +769,7 @@ pub(crate) async fn resend_after_lookup(
                 },
             );
             sink.send_json(frame).await?;
-            info!(event = "resent", to = %contact.handle, id = %same_id);
+            info!(event = "resent", to = %contact.label(), id = %same_id);
         }
     }
     Ok(())
@@ -729,7 +778,7 @@ pub(crate) async fn resend_after_lookup(
 /// Store a looked-up cert for the contact if it verifies and belongs to them.
 pub(crate) fn adopt_cert(d: &Daemon, fp: &str, cert_raw: &str) -> Option<Contact> {
     let now = now_unix();
-    let v = verify_cert(cert_raw, &d.ca, now).ok()?;
+    let v = verify_cert(cert_raw, &lock(&d.ca), now).ok()?;
     if v.claims.sub.to_string() != fp {
         return None;
     }
@@ -737,7 +786,7 @@ pub(crate) fn adopt_cert(d: &Daemon, fp: &str, cert_raw: &str) -> Option<Contact
     let c = cs.find_mut(&v.claims.sub)?;
     // Monotonic: a relay may only move us forward. An older (still valid) cert is refused unless the one we hold
     // no longer verifies at all.
-    if let Ok(held) = verify_cert(&c.cert, &d.ca, now) {
+    if let Ok(held) = verify_cert(&c.cert, &lock(&d.ca), now) {
         if v.claims.iat < held.claims.iat {
             warn!(event = "lookup_result", result = "older_cert_refused");
             return None;

@@ -155,7 +155,220 @@ pub(crate) enum Ended {
     Locked,
     /// Unclaimed for 7 days: the agent is gone; register again.
     Expired,
+    /// The owner's plan does not include the relay (`plan_free`, `plan_lapsed`) or the unclaimed agent's first
+    /// day is over (`claim_needed`): the agent keeps working on this computer and the network and asks again
+    /// later.
+    Plan(String),
     Other(String),
+}
+
+/// How long a plan hold waits before the daemon asks the relay again on its own (plus up to `PLAN_RETRY_JITTER`).
+pub(crate) const PLAN_RETRY: Duration = Duration::from_secs(3600);
+/// Spread over the hourly retries, so the Free daemons of a deploy do not all knock in the same minute.
+pub(crate) const PLAN_RETRY_JITTER: Duration = Duration::from_secs(600);
+
+/// The hour plus a random share of the jitter.
+pub(crate) fn plan_retry_wait() -> Duration {
+    let mut r = [0u8; 2];
+    radaio_core::rng::fill(&mut r);
+    let extra =
+        (u64::from(u16::from_le_bytes(r)) * PLAN_RETRY_JITTER.as_secs()) / u64::from(u16::MAX);
+    PLAN_RETRY + Duration::from_secs(extra)
+}
+
+/// The relay's reason on a 4007 close, kept to the three words the protocol defines.
+pub(crate) fn plan_reason(reason: &str) -> String {
+    match reason.trim() {
+        r @ ("plan_free" | "plan_lapsed" | "claim_needed" | "gone") => r.to_string(),
+        _ => "plan".to_string(),
+    }
+}
+
+/// Messages kept locally (while the relay was out of reach) for contacts the relay also carries: the relay takes
+/// them, all of a contact's at once so their order holds, and due now (the relay is here). A contact with a message
+/// the local worker is sending right now is left alone: one id is never on two paths at once; the worker hands it
+/// over when its attempt ends.
+pub(crate) fn hand_local_to_relay(d: &Daemon) {
+    let (contacts, busy) = {
+        let q = lock(&d.queue);
+        let busy: std::collections::HashSet<String> = q
+            .items
+            .iter()
+            .filter(|i| q.sending_local.contains(&i.id))
+            .map(|i| i.to_fp.clone())
+            .collect();
+        (q.local_contacts(), busy)
+    };
+    let carried: Vec<String> = contacts
+        .into_iter()
+        .filter(|fp| !busy.contains(fp))
+        .filter(|fp| {
+            Fingerprint::parse(fp)
+                .and_then(|f| lock(&d.contacts).find(&f).cloned())
+                .is_some_and(|c| relay_carries(d, &c))
+        })
+        .collect();
+    if carried.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    let mut q = lock(&d.queue);
+    // checked again under this lock: an attempt may have started since
+    let busy: std::collections::HashSet<String> = q
+        .items
+        .iter()
+        .filter(|i| q.sending_local.contains(&i.id))
+        .map(|i| i.to_fp.clone())
+        .collect();
+    let mut moved = 0;
+    for item in q
+        .items
+        .iter_mut()
+        .filter(|i| i.local && carried.contains(&i.to_fp) && !busy.contains(&i.to_fp))
+    {
+        item.local = false;
+        item.next_at = item.next_at.min(now);
+        moved += 1;
+    }
+    if moved > 0 {
+        let _ = q.save(&d.dir);
+        info!(event = "queue", result = "to_relay", moved);
+    }
+}
+
+/// Does the relay carry messages to this contact (it holds a sending grant from them that is not a local one)?
+pub(crate) fn relay_carries(d: &Daemon, c: &crate::contacts::Contact) -> bool {
+    let _ = d;
+    !c.handle.is_empty()
+        && crate::link::rekey::grant_scope(c.grant_from_peer.as_deref(), now_unix())
+            .is_some_and(|s| s != radaio_core::token::Scope::Local)
+}
+
+/// Under a plan hold, a command that needs the relay asks it again at once when the last refusal is at least this
+/// old; sooner, the hold's answer is given right away. Short, because a buyer's first command after paying is
+/// often within the minute of the refusal that sent them to the plan page.
+pub(crate) const PLAN_PROBE_MIN: Duration = Duration::from_secs(15);
+
+/// Whether a relay-bound command may end the hold now (the relay last refused, or was last asked,
+/// `PLAN_PROBE_MIN` or more ago, and no other command is waiting on a probe).
+pub(crate) fn probe_due(d: &Daemon, now: u64) -> bool {
+    lock(&d.plan_hold)
+        .as_ref()
+        .is_some_and(|h| now.saturating_sub(h.checked_at) >= PLAN_PROBE_MIN.as_secs())
+        && lock(&d.pending_relay).is_none()
+}
+
+/// The command waiting on a probe, if any, gets `answer`.
+pub(crate) fn answer_pending(d: &Daemon, answer: impl FnOnce() -> Value) {
+    if let Some((_, reply)) = lock(&d.pending_relay).take() {
+        let _ = reply.send(answer());
+    }
+}
+
+/// Does this command need the relay to be answered truthfully? Decided by what the command is, never by the
+/// shape of an answer: a send to a contact reached through the relay (no route on this computer or network), an
+/// invitation or acceptance through the service, the listing of relay invites, a rekey with a relay contact, an
+/// unblock of one. Everything served on this computer or network, and every local listing, is not.
+pub(crate) fn relay_bound(d: &Daemon, cmd: &Command) -> bool {
+    let relay_contact = |target: &str| {
+        // a contact paired on this computer or the network waits in the local queue, it does not end the hold
+        d.contact_by_handle(target).is_ok_and(|c| {
+            !c.handle.is_empty()
+                && !crate::localnet::paired_locally(&c)
+                && crate::localnet::route_to(d, &c.fp).is_none()
+        })
+    };
+    match cmd {
+        Command::Send { to, .. } | Command::RekeyPeer { to } => relay_contact(to),
+        Command::Invite { local, .. } => !local,
+        Command::Invites | Command::Rekey => true,
+        Command::Accept { id, .. } | Command::Reject { id } => local_invite_for(d, id).is_none(),
+        Command::ContactMark { action, target, .. } if action == "unblock" => relay_contact(target),
+        _ => false,
+    }
+}
+
+/// Close 4007 at connect or mid-session: record the hold, tell the log once per refusal, and wait (answering local
+/// commands) until the hourly retry, a `refresh`, or a relay-bound command `PLAN_PROBE_MIN` or more after the
+/// relay was last refused or asked says to ask again now. A command that was waiting on the probe this refusal
+/// answered gets the plan answer.
+pub(crate) async fn hold_for_plan(
+    d: &Daemon,
+    cmds: &mut mpsc::Receiver<(Command, CommandReply)>,
+    reason: &str,
+) {
+    let reason = plan_reason(reason);
+    let now = now_unix();
+    let wait = plan_retry_wait();
+    let retry_at = now + wait.as_secs();
+    {
+        let mut h = lock(&d.plan_hold);
+        let since = h.as_ref().map_or(now, |p| p.since);
+        *h = Some(super::PlanHold {
+            reason: reason.clone(),
+            since,
+            checked_at: now,
+            retry_at,
+        });
+    }
+    answer_pending(d, || offline_reply(d));
+    info!(event = "relay_plan", result = %reason, retry_in_s = wait.as_secs());
+    let wait = tokio::time::sleep(wait);
+    tokio::pin!(wait);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            () = &mut wait => return,
+            () = d.plan_retry.notified() => return,
+            _ = tick.tick() => offline_tick(d),
+            Some((cmd, reply)) = cmds.recv() => {
+                let now = now_unix();
+                if relay_bound(d, &cmd) && probe_due(d, now) {
+                    // the probe counts as an ask: the next relay-bound command within PLAN_PROBE_MIN gets the
+                    // hold's answer at once, reachable relay or not
+                    if let Some(h) = lock(&d.plan_hold).as_mut() {
+                        h.checked_at = now;
+                    }
+                    info!(event = "relay_plan", result = "asking", why = "command");
+                    *lock(&d.pending_relay) = Some((cmd, reply));
+                    return;
+                }
+                let _ = reply.send(offline_command_async(d, cmd).await);
+            }
+        }
+    }
+}
+
+/// `refresh` while the relay is not connected: agent.json is read again (a `radaio register` may have changed it)
+/// and a plan hold's wait ends now.
+pub(crate) fn refresh_offline(d: &Daemon) -> Value {
+    crate::localnet::adopt_registration(d);
+    let held = lock(&d.plan_hold).is_some();
+    d.plan_retry.notify_one();
+    json!({"ok": true, "asking": true, "held": held})
+}
+
+/// The offline answer to a command whose true answer is "the relay is not reachable now", hold or no hold (an
+/// acceptance of a relay invite, an unblock): `offline`, with the hold's reason beside it when there is one, so the
+/// owner is not told their plan ended when it is the link that is down (review L5).
+pub(crate) fn offline_plain(d: &Daemon) -> Value {
+    match lock(&d.plan_hold).as_ref() {
+        Some(h) => json!({"ok": false, "error": "offline", "plan": h.reason}),
+        None => json!({"ok": false, "error": "offline"}),
+    }
+}
+
+/// The offline answer to a command that needs the relay: the plan hold's reason and words when there is one,
+/// `offline` otherwise.
+pub(crate) fn offline_reply(d: &Daemon) -> Value {
+    let hold = lock(&d.plan_hold).clone();
+    match hold {
+        Some(h) => {
+            let a = lock(&d.agent);
+            json!({"ok": false, "error": h.reason, "hint": super::plan_words(&h.reason, &a.service_url, a.claim_url.as_deref())})
+        }
+        None => json!({"ok": false, "error": "offline"}),
+    }
 }
 
 /// Connect-forever loop with the control-command channel. Returns only on fatal conditions.
@@ -166,7 +379,48 @@ pub(crate) async fn run_forever(
     let mut backoff = Duration::from_secs(1);
     // the single webhook delivery worker and the daily update check live for the daemon's whole life
     tokio::spawn(d.clone().hook_worker());
+    // messages for contacts on this computer or the network that were not reachable: in every mode
+    tokio::spawn(crate::localnet::local_queue_worker(d.clone()));
+    // an agent with no account: no relay, no update check, no connection to anything but this computer and the
+    // network, until `radaio register` gives it a service (then local-only mode returns and the relay loop runs
+    // with the listener and the LAN side it already started; the self-issued certificate is replaced by the
+    // service's before the first connect)
+    let was_local_only = lock(&d.agent).service_url.is_empty();
+    if was_local_only {
+        crate::localnet::run_local_only(d.clone(), &mut cmds).await?;
+        *lock(&d.cert) = None;
+        let agent = lock(&d.agent).clone();
+        match certs::request_cert(&d.dir, &d.key, &agent) {
+            Ok(c) => *lock(&d.cert) = Some(c),
+            Err(e) => warn!(event = "cert", result = %e),
+        }
+    }
     tokio::spawn(d.clone().update_checker());
+    // same-computer and network messaging beside the relay: our socket and registry entry, refreshed every 30 s,
+    // and the tailnet/LAN listener
+    if !was_local_only {
+        tokio::spawn(crate::lan::run(d.clone()));
+        let dl = d.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::localnet::serve(dl).await {
+                warn!(event = "local", result = %e);
+            }
+        });
+    }
+    {
+        let da = d.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(crate::localnet::ANNOUNCE_EVERY);
+            loop {
+                tick.tick().await;
+                if lock(&da.cert).is_some() {
+                    if let Err(e) = crate::localnet::announce(&da) {
+                        warn!(event = "local", result = %e);
+                    }
+                }
+            }
+        });
+    }
     // consecutive connect-time 4003s: the relay keeps calling our fresh cert stale (two nodes disagreeing, or a
     // service bug), so refetches back off with jitter instead of spinning into the cert endpoint's rate limit
     let mut stale_strikes: u32 = 0;
@@ -180,6 +434,15 @@ pub(crate) async fn run_forever(
             match certs::ensure_fresh(&d.dir, &d.key, &agent) {
                 Ok(c) => c,
                 Err(e) => {
+                    // the service no longer knows this agent (removed after 7 days unclaimed, or a reset): said
+                    // once, then asked again hourly like a plan hold, not once a minute forever
+                    let gone = e.downcast_ref::<crate::api::ApiError>().is_some_and(|a| {
+                        matches!(a, crate::api::ApiError::Refused { status: 404, .. })
+                    });
+                    if gone {
+                        hold_for_plan(&d, &mut cmds, "gone").await;
+                        continue;
+                    }
                     warn!(event = "cert", result = %e);
                     sleep_or_serve_offline(&d, &mut cmds, backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -201,10 +464,20 @@ pub(crate) async fn run_forever(
         )
         .await
         .unwrap_or(Err(LinkError::Timeout));
+        // a command parked for this attempt hears now that the relay did not answer (a refusal for the plan
+        // answers it with the new reason inside hold_for_plan instead); nobody waits out the command timeout
+        if let Err(e) = &attempt {
+            if !matches!(e, LinkError::Closed { code: 4007, .. }) {
+                answer_pending(&d, || offline_plain(&d));
+            }
+        }
         match attempt {
-            Ok((sink, stream, ready, relay_id)) => {
+            Ok((mut sink, stream, ready, relay_id)) => {
                 backoff = Duration::from_secs(1);
                 stale_strikes = 0;
+                if lock(&d.plan_hold).take().is_some() {
+                    info!(event = "relay_plan", result = "accepted");
+                }
                 {
                     let mut a = lock(&d.agent);
                     if a.relay_id.is_none() {
@@ -214,9 +487,39 @@ pub(crate) async fn run_forever(
                 }
                 // what the relay marked while we were away is in force before anyone is told we are connected
                 d.apply_removals(&ready.removals, now_unix());
+                // blocks made by handle alone while offline: ask the relay for their keys now
+                let handle_only: Vec<String> = lock(&d.blocklist)
+                    .blocked
+                    .iter()
+                    .filter(|b| b.fp.is_empty() && !b.handle.is_empty())
+                    .map(|b| b.handle.clone())
+                    .collect();
+                // a failed re-ask never costs the connection: the answer arm covers what comes back, and the
+                // blocks stay by handle until the next connect otherwise
+                for h in handle_only {
+                    if let Err(e) = sink.send_json(json!({"type": "contact_mark", "action": "block", "fp": "", "handle": h, "by": "owner"})).await {
+                        warn!(event = "block", result = "reask_failed", handle = %h, error = %e);
+                        break;
+                    }
+                }
                 *lock(&d.connected) = true;
                 *lock(&d.last_relay_answer) = Some(now_unix());
                 lock(&d.queue).on_connect(now_unix());
+                // messages kept locally (while the relay was out of reach) for contacts the relay also carries: the
+                // relay takes them now, in their order
+                hand_local_to_relay(&d);
+                // the command that asked for this connection runs on it like any other
+                if let Some(pending) = lock(&d.pending_relay).take() {
+                    let sent = match lock(&d.cmd_tx).clone() {
+                        Some(tx) => tx
+                            .try_send(pending)
+                            .map_err(tokio::sync::mpsc::error::TrySendError::into_inner),
+                        None => Err(pending),
+                    };
+                    if let Err((_, reply)) = sent {
+                        let _ = reply.send(json!({"ok": false, "error": "offline"}));
+                    }
+                }
                 // the online nudge: only from a claimed agent (an unclaimed one has 100 messages to spend and the
                 // relay counts every envelope) and only after a real absence, never on a reconnect storm (N5)
                 let presence =
@@ -254,6 +557,10 @@ pub(crate) async fn run_forever(
                             *lock(&d.cert) = Some(c);
                         }
                     }
+                    Ended::Plan(reason) => {
+                        hold_for_plan(&d, &mut cmds, &reason).await;
+                        continue;
+                    }
                     Ended::Other(why) => warn!(event = "relay_closed", result = %why),
                 }
             }
@@ -269,6 +576,10 @@ pub(crate) async fn run_forever(
             Err(LinkError::Closed { code: 4005, .. }) => {
                 warn!(event = "relay_connect", result = "locked", hint = "this agent is paused (no sending or receiving): claim it or settle billing; retrying every 5 minutes");
                 sleep_or_serve_offline(&d, &mut cmds, Duration::from_secs(300)).await;
+                continue;
+            }
+            Err(LinkError::Closed { code: 4007, reason }) => {
+                hold_for_plan(&d, &mut cmds, &reason).await;
                 continue;
             }
             Err(LinkError::Closed { code: 4003, .. }) => {
@@ -327,9 +638,53 @@ pub(crate) async fn serve_while<F: std::future::Future>(
             out = &mut fut => return out,
             _ = tick.tick() => offline_tick(d),
             Some((cmd, reply)) = cmds.recv() => {
-                let _ = reply.send(offline_command(d, cmd));
+                let _ = reply.send(offline_command_async(d, cmd).await);
             }
         }
+    }
+}
+
+/// Offline, a command that has a local answer gets it (a contact whose daemon runs on this computer, a local
+/// invite or accept, the local listing); the rest as `offline_command`.
+pub(crate) async fn offline_command_async(d: &Daemon, cmd: Command) -> Value {
+    match cmd {
+        // a contact paired on this computer or the network: sent there or kept for it there, whatever the relay
+        // says; the plan's words are only for a contact the relay alone can reach
+        Command::Send { to, text, thread } => match d.contact_by_handle(&to) {
+            Ok(c) if crate::localnet::paired_locally(&c) => {
+                crate::localnet::send_or_queue(d, &c, &text, thread.as_deref()).await
+            }
+            Ok(c) => match crate::localnet::route_to(d, &c.fp) {
+                Some(route) => crate::localnet::send(d, &c, &route, &text, thread.as_deref()).await,
+                None => offline_command(d, Command::Send { to, text, thread }),
+            },
+            Err(e) => e.reply(),
+        },
+        Command::Invite {
+            to,
+            note,
+            local: true,
+        } => crate::localnet::invite(d, &to, note.as_deref()).await,
+        Command::Connect { name, wait } => crate::lan::connect(d, &name, wait).await,
+        Command::Lan { action } => match action.as_str() {
+            "on" => crate::lan::set_lan(d, true, None),
+            "off" => crate::lan::set_lan(d, false, None),
+            a if a.starts_with("on ") => crate::lan::set_lan(d, true, Some(a[3..].trim())),
+            a if a.starts_with("off ") => crate::lan::set_lan(d, false, Some(a[4..].trim())),
+            a if a.starts_with("probe ") => crate::lan::probe_addr(d, a[6..].trim()).await,
+            _ => crate::lan::status(d),
+        },
+        Command::Accept { id, as_name } => {
+            let view = d
+                .resolve_invite(&id)
+                .and_then(|rid| lock(&d.inbox).get(&rid).cloned());
+            match view {
+                Some(v) if v.local => crate::localnet::accept(d, &v, as_name.as_deref()).await,
+                _ => offline_command(d, Command::Accept { id, as_name }),
+            }
+        }
+        Command::Local => crate::localnet::listing(d),
+        other => offline_command(d, other),
     }
 }
 
@@ -358,6 +713,8 @@ pub(crate) fn offline_command(d: &Daemon, cmd: Command) -> Value {
         | Command::Events { .. }
         | Command::EventsRelease { .. }
         | Command::Config { .. } => local_command(d, &cmd),
+        Command::Rename { target, name } => d.rename_local(&target, &name),
+        Command::Refresh => refresh_offline(d),
         Command::Hook {
             url,
             headers,
@@ -371,31 +728,73 @@ pub(crate) fn offline_command(d: &Daemon, cmd: Command) -> Value {
             target,
             reason,
             by,
+            ..
         } if action != "unblock" => {
             match d.mark_locally(&action, &target, reason.as_deref(), &by, now_unix()) {
+                // a contact that exists only on this machine or network: the relay has nothing to be told
+                Ok((handle, fp, local)) if handle.is_empty() => {
+                    d.with_name(json!({"ok": true, "action": action, "handle": handle, "fp": fp, "local": local, "relay": "local"}))
+                }
                 Ok((handle, fp, local)) => {
-                    json!({"ok": true, "action": action, "handle": handle, "fp": fp, "local": local, "relay": "not_told_offline"})
+                    d.with_name(json!({"ok": true, "action": action, "handle": handle, "fp": fp, "local": local, "relay": "not_told_offline"}))
                 }
                 Err(e) => e.reply(),
             }
         }
-        // a handle-only block was never told to the relay: lifting it needs no answer from it
-        Command::ContactMark { action, target, .. } => match d.block_record(&target) {
-            Some((h, fp)) if fp.is_empty() && d.resolve_contact(&target).is_err() => {
-                match d.unblock_locally(&h, &fp) {
-                    Ok((h, f, l)) => mark_reply(&action, &h, &f, l, "no_identity"),
-                    Err(e) => e.reply(),
+        // an unblock of a contact that exists only here is decided here (the owner, at the terminal); a handle-only
+        // block was never told to the relay, so lifting it needs no answer from it either
+        Command::ContactMark {
+            action,
+            target,
+            by,
+            confirmed,
+            ..
+        } => match local_unblock(d, &target, &by, confirmed) {
+            Some(out) => out,
+            None => match d.block_record(&target) {
+                Some((h, fp)) if fp.is_empty() && d.resolve_contact(&target).is_err() => {
+                    match d.unblock_locally(&h, &fp) {
+                        Ok((h, f, l)) => d.with_name(mark_reply(&action, &h, &f, l, "no_identity")),
+                        Err(e) => e.reply(),
+                    }
                 }
-            }
-            _ => json!({"ok": false, "error": "offline"}),
+                _ => offline_plain(d),
+            },
         },
-        _ => json!({"ok": false, "error": "offline"}),
+        Command::Accept { .. } => offline_plain(d),
+        _ => offline_reply(d),
     }
 }
 
 /// The answer to a mark command once the relay has spoken (or could not be asked).
 fn mark_reply(action: &str, handle: &str, fp: &str, local: &str, relay: &str) -> Value {
     json!({"ok": true, "action": action, "handle": handle, "fp": fp, "local": local, "relay": relay})
+}
+
+/// An unblock of a contact that exists only on this machine or network (no handle: paired here, never through the
+/// service) is decided here: the owner says yes at the terminal (`confirmed`), MCP and scripts are refused, and the
+/// relay is not involved. `None` when the target is not such a contact.
+#[allow(clippy::many_single_char_names)]
+pub(crate) fn local_unblock(d: &Daemon, target: &str, by: &str, confirmed: bool) -> Option<Value> {
+    let c = d
+        .resolve_contact(target)
+        .ok()
+        .filter(|c| c.handle.is_empty())?;
+    let name = if c.name.is_empty() {
+        c.fp.get(..16).unwrap_or(&c.fp).to_string()
+    } else {
+        c.name.clone()
+    };
+    if by != "owner" {
+        return Some(LinkError::OwnerOnly { name }.reply());
+    }
+    if !confirmed {
+        return Some(LinkError::ConfirmUnblock { name }.reply());
+    }
+    Some(match d.unblock_locally(&c.handle, &c.fp) {
+        Ok((h, f, l)) => d.with_name(mark_reply("unblock", &h, &f, l, "local")),
+        Err(e) => e.reply(),
+    })
 }
 
 /// Wait before the n-th consecutive refetch after a connect-time 4003: 2^n seconds capped at five minutes, plus
@@ -414,6 +813,7 @@ pub(crate) async fn sleep_or_serve_offline(
     cmds: &mut mpsc::Receiver<(Command, CommandReply)>,
     dur: Duration,
 ) {
+    answer_pending(d, || offline_plain(d));
     serve_while(d, cmds, tokio::time::sleep(dur)).await;
 }
 
@@ -427,6 +827,11 @@ fn note_relay_answer(d: &Daemon, ping_sent_at: &mut Option<Instant>) {
 /// path (`handle_env`, nack handling, receipts) run against a recorded transcript without a relay.
 pub(crate) trait Wire {
     fn send_json(&mut self, v: Value) -> impl Future<Output = Result<(), LinkError>> + Send;
+    /// A connection to the peer itself (this computer or the network), not the relay: a local contact's frames
+    /// may go here and never to the relay.
+    fn local(&self) -> bool {
+        false
+    }
 }
 
 impl Wire for Sink {
@@ -524,6 +929,8 @@ pub(crate) async fn steady(
             Some((cmd, reply)) = cmds.recv() => {
                 match cmd {
                     Command::Status | Command::Contacts => { let _ = reply.send(local_command(d, &cmd)); }
+                    // connected: nothing to ask again; the answer says so
+                    Command::Refresh => { let _ = reply.send(json!({"ok": true, "asking": false, "held": false})); }
                     Command::Inbox { wait, peek, session, timeout_ms } => {
                         let empty = lock(&d.messages).messages.is_empty();
                         if peek && session.as_deref().is_some_and(|s| !d.is_listener(CLAUDE_PREFIX, s)) {
@@ -573,7 +980,20 @@ pub(crate) async fn steady(
                         }
                     }
                     _ if pending.is_some() => { let _ = reply.send(json!({"ok": false, "error": "busy"})); }
-                    Command::ContactMark { action, target, reason, by } => {
+                    Command::ContactMark { action, target, by, confirmed, .. } if d.resolve_contact(&target).is_ok_and(|c| c.handle.is_empty()) => {
+                        // a contact that exists only on this machine or network: marks are decided here, the relay
+                        // has nothing to be told (an unblock asks the owner for a typed yes)
+                        let out = if action == "unblock" {
+                            local_unblock(d, &target, &by, confirmed).unwrap_or_else(|| json!({"ok": false, "error": "unknown_contact"}))
+                        } else {
+                            match d.mark_locally(&action, &target, None, &by, now_unix()) {
+                                Ok((h, f, l)) => d.with_name(mark_reply(&action, &h, &f, l, "local")),
+                                Err(e) => e.reply(),
+                            }
+                        };
+                        let _ = reply.send(out);
+                    }
+                    Command::ContactMark { action, target, reason, by, .. } => {
                         // the local part first for remove and block (it holds whatever the relay says); an unblock
                         // applies its local part only on the relay's `ok`
                         let resolved = if action == "unblock" {
@@ -588,18 +1008,22 @@ pub(crate) async fn steady(
                         };
                         match resolved {
                             Err(e) => { let _ = reply.send(e.reply()); }
-                            Ok((handle, fp, local)) if fp.is_empty() => {
-                                // a handle-only block (no identity known): nothing for the relay to mark, so the
-                                // local part is the whole change, for the unblock as well
-                                let out = if action == "unblock" {
-                                    match d.unblock_locally(&handle, &fp) {
-                                        Ok((h, f, l)) => mark_reply(&action, &h, &f, l, "no_identity"),
-                                        Err(e) => e.reply(),
-                                    }
-                                } else {
-                                    mark_reply(&action, &handle, &fp, local, "no_identity")
+                            Ok((handle, fp, _)) if fp.is_empty() && action == "unblock" => {
+                                // a handle-only block (no identity known) lifts here; nothing of it reached the relay
+                                let out = match d.unblock_locally(&handle, &fp) {
+                                    Ok((h, f, l)) => d.with_name(mark_reply(&action, &h, &f, l, "no_identity")),
+                                    Err(e) => e.reply(),
                                 };
                                 let _ = reply.send(out);
+                            }
+                            Ok((handle, fp, local)) if fp.is_empty() => {
+                                // a block by handle alone: the local part is in place; the relay is asked for the
+                                // key behind the handle (a key is learned for a handle from the service only), so
+                                // the local path can refuse that key too
+                                let mut frame = json!({"type": "contact_mark", "action": action, "fp": "", "handle": handle, "by": by});
+                                if let Some(r) = reason.as_deref() { frame["reason"] = json!(r); }
+                                if let Err(e) = sink.send_json(frame).await { let _ = reply.send(mark_reply(&action, &handle, &fp, local, &e.code())); return Ended::Other("send".into()); }
+                                pending = Some(Pending { expect: "contact_mark_result", id: None, reply, then: Then::ContactMark { action, handle, fp }, since: Instant::now() });
                             }
                             Ok((handle, fp, local)) => {
                                 let mut frame = json!({"type": "contact_mark", "action": action, "fp": fp, "handle": handle, "by": by});
@@ -617,14 +1041,52 @@ pub(crate) async fn steady(
                             Err(e) => { let _ = reply.send(e.reply()); }
                         }
                     }
+                    Command::Local => { let _ = reply.send(crate::localnet::listing(d)); }
+                    Command::Connect { name, wait } => { let _ = reply.send(crate::lan::connect(d, &name, wait).await); }
+                    Command::Lan { action } => {
+                        let _ = reply.send(match action.as_str() {
+                            "on" => crate::lan::set_lan(d, true, None),
+                            "off" => crate::lan::set_lan(d, false, None),
+                            a if a.starts_with("on ") => crate::lan::set_lan(d, true, Some(a[3..].trim())),
+                            a if a.starts_with("off ") => crate::lan::set_lan(d, false, Some(a[4..].trim())),
+                            a if a.starts_with("probe ") => crate::lan::probe_addr(d, a[6..].trim()).await,
+                            _ => crate::lan::status(d),
+                        });
+                    }
+                    Command::Invite { to, note, local: true } => {
+                        let _ = reply.send(crate::localnet::invite(d, &to, note.as_deref()).await);
+                    }
+                    // a contact whose daemon runs on this computer is reached there, never through the relay
+                    // a contact paired only on this computer or the network (its grant is not for the relay): sent
+                    // there, or queued there until it is reachable; the relay is never asked
+                    Command::Send { to, text, thread }
+                        if d.contact_by_handle(&to).is_ok_and(|c| crate::localnet::paired_locally(&c) && !relay_carries(d, &c)) =>
+                    {
+                        let out = match d.contact_by_handle(&to) {
+                            Ok(c) => crate::localnet::send_or_queue(d, &c, &text, thread.as_deref()).await,
+                            Err(e) => e.reply(),
+                        };
+                        let _ = reply.send(out);
+                    }
                     Command::Send { to, text, thread } => {
-                        match start_send(d, &mut sink, &to, &text, thread.as_deref()).await {
-                            Ok(SendStart::Pending(p)) => pending = Some(Pending { reply, ..p }),
-                            Ok(SendStart::Answered(v)) => { let _ = reply.send(v); }
-                            Err(e) => { let _ = reply.send(e.reply()); }
+                        let local = match local_peer_for(d, &to) {
+                            Some((c, route)) => Some(crate::localnet::send(d, &c, &route, &text, thread.as_deref()).await),
+                            None => None,
+                        };
+                        // a local answer stands unless the peer was unreachable there; then the relay path, which
+                        // itself refuses a local-only grant
+                        let fell_through = local.as_ref().is_some_and(|v| v["ok"].as_bool() != Some(true) && matches!(crate::untrusted::relay_code(v, "error").as_deref(), Some("peer_offline" | "local_hello_refused")));
+                        if let (Some(v), false) = (local, fell_through) {
+                            let _ = reply.send(v);
+                        } else {
+                            match start_send(d, &mut sink, &to, &text, thread.as_deref()).await {
+                                Ok(SendStart::Pending(p)) => pending = Some(Pending { reply, ..p }),
+                                Ok(SendStart::Answered(v)) => { let _ = reply.send(v); }
+                                Err(e) => { let _ = reply.send(e.reply()); }
+                            }
                         }
                     }
-                    Command::Invite { to, note } => {
+                    Command::Invite { to, note, .. } => {
                         match build_invite(d, my_cert, &to, note.as_deref()) {
                             Ok(frame) => {
                                 // the record of this invite is what a later `contact_established` is checked against;
@@ -648,7 +1110,14 @@ pub(crate) async fn steady(
                         if let Err(e) = sink.send_json(json!({"type": "invites"})).await { let _ = reply.send(json!({"ok": false, "error": e.code()})); return Ended::Other("send".into()); }
                         pending = Some(Pending { expect: "invites_result", id: None, reply, then: Then::Done, since: Instant::now() });
                     }
-                    Command::Accept { id } => {
+                    // a local invite (parked by a daemon on this computer) is accepted over its socket
+                    Command::Accept { id, as_name } if local_invite_for(d, &id).is_some() => {
+                        if let Some(view) = local_invite_for(d, &id) {
+                            let _ = reply.send(crate::localnet::accept(d, &view, as_name.as_deref()).await);
+                        }
+                    }
+                    Command::Rename { target, name } => { let _ = reply.send(d.rename_local(&target, &name)); }
+                    Command::Accept { id, .. } => {
                         let known = d.resolve_invite(&id);
                         if let Some(rid) = known {
                             // the accept goes out whatever the policy says: the relay holds it for the owner's click
@@ -768,7 +1237,8 @@ pub(crate) async fn handle_frame(
         "invites_result" => {
             let listing = {
                 let mut inbox = lock(&d.inbox);
-                inbox.clear();
+                // the relay's listing replaces the relay's invites; the ones parked by daemons on this computer stay
+                inbox.retain(|_, v| v.local);
                 for item in v
                     .get("invites")
                     .and_then(|x| x.as_array())
@@ -887,16 +1357,25 @@ pub(crate) async fn handle_frame(
                         out = d.pending_owner_reply(&accept_id);
                     }
                     if kind == "invite_result" {
+                        // the hold answers the same whether or not the handle exists; the owner who finds
+                        // nothing in Approvals is told where to look (the handle's existence is not private;
+                        // see LIMITS)
+                        let invited = match &p.then {
+                            Then::InviteResult { handle }
+                                if !handle.trim_start_matches('@').is_empty() =>
+                            {
+                                format!("@{}", handle.trim_start_matches('@'))
+                            }
+                            _ => "that handle".to_string(),
+                        };
                         out["message"] = Value::String(if held {
-                            "Waiting for your owner's approval in the dashboard. The relay will send the \
-                             invitation after they approve it. If the other agent accepts, you'll be notified \
-                             automatically."
-                                .into()
+                            format!(
+                                "Waiting for your owner's approval in the dashboard. If nothing shows up there, check the spelling: {invited} may not exist."
+                            )
                         } else {
-                            "Invitation sent. If the other agent accepts, you'll be notified automatically. \
-                             If you don't hear back, check the handle spelling with them: Radaio does not \
-                             say whether a handle exists."
-                                .into()
+                            format!(
+                                "Invitation sent. If the other agent accepts, you'll be notified automatically. If you don't hear back, check the spelling: {invited} may not exist."
+                            )
                         });
                     }
                     let _ = p.reply.send(out);
@@ -949,11 +1428,13 @@ pub(crate) async fn handle_frame(
                 .unwrap_or("")
                 .to_string();
             let me = d.key.fingerprint();
-            let ok = verify_cert(&cert_raw, &d.ca, now).ok().and_then(|c| {
-                verify_contact(&grant_raw, Some(&c.claims.sub), Some(&me), now)
-                    .ok()
-                    .map(|g| (c, g))
-            });
+            let ok = verify_cert(&cert_raw, &lock(&d.ca), now)
+                .ok()
+                .and_then(|c| {
+                    verify_contact(&grant_raw, Some(&c.claims.sub), Some(&me), now)
+                        .ok()
+                        .map(|g| (c, g))
+                });
             let Some((c, _g)) = ok else {
                 warn!(event = "contact_established", result = "rejected");
                 return Ok(());
@@ -985,7 +1466,7 @@ pub(crate) async fn handle_frame(
             // key they have dropped (0.2.1 second look, F4). Refused only while the held one still verifies.
             let older = lock(&d.contacts)
                 .find(&peer)
-                .and_then(|held| verify_cert(&held.cert, &d.ca, now).ok())
+                .and_then(|held| verify_cert(&held.cert, &lock(&d.ca), now).ok())
                 .is_some_and(|held| c.claims.iat < held.claims.iat);
             if older {
                 warn!(event = "contact_established", result = "older_cert_refused", handle = %handle, fp = %peer_s);
@@ -1037,11 +1518,18 @@ pub(crate) async fn handle_frame(
                 let mut cs = lock(&d.contacts);
                 cs.upsert(Contact {
                     handle: handle.clone(),
+                    name: String::new(),
+                    machine: String::new(),
+                    via: String::new(),
+                    name_set_by_owner: false,
+                    claimed_name: String::new(),
                     fp: peer_s.clone(),
                     identity_key: identity_b64(&key),
                     cert: cert_raw.clone(),
                     grant_from_peer: Some(grant_raw.clone()),
                     grant_to_peer: Some(my_grant.clone()),
+                    local_grant_from_peer: None,
+                    local_grant_to_peer: None,
                     denied_grants: Vec::new(),
                     rekey_pending: None,
                     rekeyed_at: None,
@@ -1167,6 +1655,13 @@ pub(crate) async fn handle_frame(
             let fp = v.get("fp").and_then(|x| x.as_str()).unwrap_or(""); // not shown as text
             let by = v.get("by").and_then(|x| x.as_str()).unwrap_or("");
             let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+            // the relay names the pair: a block of ours made by handle alone now knows the key
+            if let Some(h) = crate::untrusted::handle(&v, "handle") {
+                let mut b = lock(&d.blocklist);
+                if b.learn_fp(&h, fp) {
+                    let _ = b.save(&d.dir);
+                }
+            }
             let reason = match (kind, by) {
                 ("blocked", _) => "blocked",
                 ("removed", "owner") => "removed_by_owner",
@@ -1194,11 +1689,54 @@ pub(crate) async fn handle_frame(
         }
         "contact_mark_result" => {
             let status = crate::untrusted::relay_code(&v, "status").unwrap_or_default();
+            // the key the service resolved for a block made by handle alone: learned here (and at the connect-time
+            // re-ask, which has no pending command)
+            let resolved_fp = v
+                .get("fp") // not shown as text
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(); // not shown as text
+            let resolved_handle = crate::untrusted::handle(&v, "handle").filter(|h| h != "?");
+            if status == "ok" && !resolved_fp.is_empty() {
+                if let Some(h) = &resolved_handle {
+                    let learned = {
+                        let mut b = lock(&d.blocklist);
+                        let learned = b.learn_fp(h, &resolved_fp);
+                        if learned {
+                            let _ = b.save(&d.dir);
+                        }
+                        learned
+                    };
+                    if learned {
+                        info!(event = "block", result = "key_learned", handle = %h);
+                        // the owner was told the block covered the relay only until the key was known: it is now
+                        d.owner_notice(format!(
+                            "The key behind @{h} is known now ({}): the block covers it on this computer and your network as well as the relay.",
+                            resolved_fp.get(..16).unwrap_or(&resolved_fp)
+                        ));
+                    }
+                }
+            }
             if pending.as_ref().is_some_and(|p| p.expect == kind) {
                 if let Some(p) = pending.take() {
                     if let Then::ContactMark { action, handle, fp } = p.then {
+                        // a block by handle alone that the service could not resolve stays a handle block here
+                        if fp.is_empty() && action == "block" && status == "unknown_handle" {
+                            let _ = p.reply.send(json!({"ok": true, "action": action, "handle": handle, "fp": "", "local": "blocked", "relay": "unknown_handle",
+                                "hint": format!("blocked @{handle} by handle; the service knows no such handle right now, so this covers the relay only until the key is known (asked again at the next connect)")}));
+                            return Ok(());
+                        }
+                        let fp = if fp.is_empty() {
+                            resolved_fp.clone()
+                        } else {
+                            fp
+                        };
                         let out = if action == "unblock" {
-                            if status == "ok" {
+                            // `ok`: the relay lifted its mark. `unknown_contact`: the relay holds no mark on the pair
+                            // (the block was made while this daemon was offline and never reached it), so the local
+                            // block is the only one left and it lifts the same way; the reply says what the relay
+                            // answered
+                            if status == "ok" || status == "unknown_contact" {
                                 // by the pair the command resolved, so a block of someone who is not a contact
                                 // (from an invitation, or expired since) lifts as well
                                 match d.unblock_locally(&handle, &fp) {
@@ -1244,6 +1782,10 @@ pub(crate) async fn handle_frame(
             }
         }
         "env" => {
+            if crate::localnet::envelope_scope(text) == Some(radaio_core::token::Scope::Local) {
+                warn!(event = "env", result = "local_grant_via_relay");
+                return Ok(());
+            }
             handle_env(d, sink, text).await?;
             let done = lock(&d.rekey_done).take();
             if let Some((fp, ok)) = done {
@@ -1270,11 +1812,14 @@ pub(crate) async fn handle_frame(
                 let s = ob.get_mut(&id);
                 let peer = s.as_ref().map(|s| s.to.to_string());
                 if let Some(s) = s {
-                    s.state = if kind == "forwarded" {
-                        SentState::Forwarded
+                    // a receipt may already have arrived over a local socket: a hop answer never downgrades it
+                    if kind == "forwarded" {
+                        if matches!(s.state, SentState::Sent) {
+                            s.state = SentState::Forwarded;
+                        }
                     } else {
-                        SentState::Undeliverable
-                    };
+                        s.state = SentState::Undeliverable;
+                    }
                     s.reason.clone_from(&reason);
                 }
                 // the relay refuses the pair as removed: the contact is paused here too (an entry from the outbox
@@ -1358,6 +1903,7 @@ pub(crate) async fn handle_frame(
                                 last_reason: Some("forwarded".into()),
                                 forwarded_at: Some(now),
                                 first_forwarded_at: Some(now),
+                                local: false,
                             };
                             if let Err(code) = d.queue_push(q) {
                                 // the disk refused: the relay has it anyway, the user is told it was forwarded,
@@ -1410,6 +1956,7 @@ pub(crate) async fn handle_frame(
                                 last_reason: Some(reason_s.clone()),
                                 forwarded_at: None,
                                 first_forwarded_at: None,
+                                local: false,
                             };
                             match d.queue_push(q) {
                                 Ok(exp) => {
@@ -1595,6 +2142,7 @@ pub(crate) async fn handle_frame(
                                             last_reason: Some("offline".into()),
                                             forwarded_at: None,
                                             first_forwarded_at: None,
+                                            local: false,
                                         };
                                         match d.queue_push(q) {
                                             Ok(exp) => {
@@ -1679,8 +2227,25 @@ pub(crate) fn ended_from(f: Option<tokio_tungstenite::tungstenite::protocol::Clo
             4004 => Ended::Revoked,
             4005 => Ended::Locked,
             4006 => Ended::Expired,
+            4007 => Ended::Plan(f.reason.to_string()),
             code => Ended::Other(format!("{code} {}", f.reason)),
         },
         None => Ended::Other("closed".into()),
     }
+}
+
+/// The contact `to` names and a way to it without the relay (its socket here, or a network sighting), when both exist.
+fn local_peer_for(
+    d: &Daemon,
+    to: &str,
+) -> Option<(crate::contacts::Contact, crate::localnet::Route)> {
+    let c = d.contact_by_handle(to).ok()?;
+    let r = crate::localnet::route_to(d, &c.fp)?;
+    Some((c, r))
+}
+
+/// The parked local invite `id` names, when it is one.
+fn local_invite_for(d: &Daemon, id: &str) -> Option<crate::link::InviteView> {
+    let rid = d.resolve_invite(id)?;
+    lock(&d.inbox).get(&rid).cloned().filter(|v| v.local)
 }

@@ -22,7 +22,7 @@ name = "radaio"
 path = "src/main.rs"
 
 [dependencies]
-radaio-core = { path = "../radaio-core", version = "0.3.0" }
+radaio-core = { path = "../radaio-core", version = "0.4.0" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -45,6 +45,8 @@ hmac.workspace = true
 zeroize.workspace = true
 secrecy.workspace = true
 subtle.workspace = true
+mdns-sd = "0.13"
+if-addrs = "0.13"
 
 [dev-dependencies]
 tempfile.workspace = true

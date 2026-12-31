@@ -48,12 +48,18 @@ impl Daemon {
     /// MCP, `inbox --wait`) but from `radaio` itself: `from_fp` is our own fingerprint, so no receipt ever goes
     /// anywhere for it.
     pub(crate) fn notice(&self, kind: &str, thread: &str, text: String) {
+        self.notice_about(kind, thread, text, None);
+    }
+
+    /// `notice`, stamped with the contact (fingerprint) it is about, so it can be found again by that alone.
+    pub(crate) fn notice_about(&self, kind: &str, thread: &str, text: String, about: Option<&str>) {
         let now = now_unix();
         let mut id = [0u8; 16];
         radaio_core::rng::fill(&mut id);
         let m = Received {
             id: b64_encode(&id),
             from_handle: "radaio".into(),
+            from_name: None,
             from_fp: self.key.fingerprint().to_string(),
             text,
             thread: Some(thread.into()),
@@ -62,6 +68,7 @@ impl Daemon {
             stored_at: now,
             local: true,
             kind: Some(kind.into()),
+            about: about.map(String::from),
         };
         let stored = {
             let mut inbox = lock(&self.messages);

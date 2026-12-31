@@ -11,8 +11,26 @@ pub(crate) const CONTACTS_FILE: &str = "contacts.json";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Contact {
-    /// Service-verified handle from the peer's cert, without `@`.
+    /// Service-verified handle from the peer's cert, without `@`; empty for a contact paired without the service
+    /// (this computer, the tailnet, a LAN). `@name` always means a handle; a local name is never shown with `@`.
     pub handle: String,
+    /// The name a locally paired agent gave itself (its local certificate), as a label for people: free text
+    /// without `@`, pinned to the key here. Empty for a relay-only contact.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Where the local pairing happened, in the daemon's words ("this computer", "your own machine on the
+    /// tailnet (same login, 100.x)", "this LAN (192.168.x)"), for listings.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine: String,
+    /// The transport of the local pairing: "unix", "tailnet", "lan"; empty for a relay contact.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
+    /// The owner chose `name` (`radaio rename`, `radaio accept --as`): a peer's own claim never overwrites it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_set_by_owner: bool,
+    /// What the peer last called itself (its certificate), so a change is noted once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claimed_name: String,
     pub fp: String,
     /// Peer identity public key, base64url.
     pub identity_key: String,
@@ -24,6 +42,13 @@ pub(crate) struct Contact {
     /// Grant I issued to the peer (kept so renewal and removal know what is out there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_to_peer: Option<String>,
+    /// The grants of a local pairing (scope `local`), when this contact is also a relay contact: one entry, two
+    /// ways to reach it; the relay grants stay in `grant_from_peer`/`grant_to_peer`. For a contact paired only
+    /// locally the local grants are in the main fields and these repeat them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_grant_from_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_grant_to_peer: Option<String>,
     pub established_at: u64,
     /// Local policy: which capabilities I honour from this peer (effective caps = grant ∩ this).
     #[serde(default = "default_caps")]
@@ -75,11 +100,19 @@ pub(crate) struct Paused {
 impl Paused {
     /// The reason in the words the agent reads.
     pub(crate) fn describe(reason: &str) -> &'static str {
-        match reason {
-            "removed_by_owner" => "removed by your owner from the dashboard",
-            "removed_by_peer" => "removed by the other side",
-            "blocked" => "blocked",
-            _ => "removed or blocked at the relay",
+        Self::describe_for(reason, false)
+    }
+
+    /// The same, for a contact that exists only on this computer or network (`local`): the relay is never named
+    /// for it, because it was never involved.
+    pub(crate) fn describe_for(reason: &str, local: bool) -> &'static str {
+        match (reason, local) {
+            ("removed_by_owner", _) => "removed by your owner from the dashboard",
+            ("removed_by_peer", _) => "removed by the other side",
+            ("blocked", true) => "blocked on this machine",
+            ("blocked", false) => "blocked",
+            (_, true) => "removed or blocked on this machine",
+            (_, false) => "removed or blocked at the relay",
         }
     }
 }
@@ -127,6 +160,15 @@ impl fmt::Debug for PendingRekey {
 }
 
 impl Contact {
+    /// How this contact is written: `@handle` for a registered one, the bare local name otherwise.
+    pub(crate) fn label(&self) -> String {
+        if self.handle.is_empty() {
+            self.name.clone()
+        } else {
+            format!("@{}", self.handle)
+        }
+    }
+
     /// Our accept went out but the other side's permission has not come back: not a contact yet. Nothing is sent
     /// to it, nothing taken from it, until `contact_acked` completes it (or it is dropped).
     pub(crate) fn provisional(&self) -> bool {
@@ -291,11 +333,37 @@ impl Contacts {
     pub(crate) fn upsert(&mut self, mut c: Contact) {
         if let Some(existing) = self.contacts.iter().position(|x| x.fp == c.fp) {
             let old = &self.contacts[existing];
+            // one key, two ways to reach it: a local pairing never renames a relay contact (its handle stays
+            // byte for byte), and a relay pairing keeps the local name and where it was made
+            if c.handle.is_empty() {
+                c.handle.clone_from(&old.handle);
+            }
+            if c.name.is_empty() {
+                c.name.clone_from(&old.name);
+                c.machine.clone_from(&old.machine);
+                c.via.clone_from(&old.via);
+            }
+            // the owner's label wins over whatever a re-pairing brings
+            if old.name_set_by_owner && !c.name_set_by_owner {
+                c.name.clone_from(&old.name);
+                c.name_set_by_owner = true;
+            }
+            // the peer's latest claim is kept even when the owner's name wins, so a change is noted once
+            if c.claimed_name.is_empty() {
+                c.claimed_name.clone_from(&old.claimed_name);
+            }
             if c.grant_from_peer.is_none() {
                 c.grant_from_peer.clone_from(&old.grant_from_peer);
             }
             if c.grant_to_peer.is_none() {
                 c.grant_to_peer.clone_from(&old.grant_to_peer);
+            }
+            if c.local_grant_from_peer.is_none() {
+                c.local_grant_from_peer
+                    .clone_from(&old.local_grant_from_peer);
+            }
+            if c.local_grant_to_peer.is_none() {
+                c.local_grant_to_peer.clone_from(&old.local_grant_to_peer);
             }
             if c.denied_grants.is_empty() {
                 c.denied_grants.clone_from(&old.denied_grants);

@@ -23,7 +23,20 @@ pub(crate) fn local_command(d: &Daemon, cmd: &Command) -> Value {
                 // answered within 10 s); a silent socket is reported for what it is (review 2026-12-22)
                 "connected": *lock(&d.connected) && relay_answer_age(d).is_some_and(|s| s <= RELAY_SILENT_AFTER_S),
                 "socket_open": *lock(&d.connected),
+                // same-computer messaging: a daemon with no account is local only; the live local peers either way
+                "local_only": a.service_url.is_empty(),
+                "local_peers": crate::localnet::peers(d).len(),
+                "net": crate::lan::status(d),
                 "relay_answered_s_ago": relay_answer_age(d),
+                // the relay refused this agent's plan: reason, when, when the daemon asks again, and the owner's
+                // sentence (what still works, where reach beyond it comes from)
+                "plan_hold": lock(&d.plan_hold).as_ref().map(|h| json!({
+                    "reason": h.reason,
+                    "since": h.since,
+                    "checked_at": h.checked_at,
+                    "retry_in_s": h.retry_at.saturating_sub(now_unix()),
+                    "words": super::plan_words(&h.reason, &a.service_url, a.claim_url.as_deref()),
+                })),
                 "contacts": lock(&d.contacts).contacts.len(),
                 "pending_invites": lock(&d.inbox).len(),
                 "unread": lock(&d.messages).messages.len(),
@@ -65,7 +78,9 @@ pub(crate) fn local_command(d: &Daemon, cmd: &Command) -> Value {
                 .iter()
                 .map(|x| {
                     json!({
-                        "handle": x.handle, "fp": x.fp, "established_at": x.established_at,
+                        "handle": x.handle, "name": x.name, "label": x.label(), "machine": x.machine, "via": x.via,
+                        "local": x.local_grant_from_peer.is_some(),
+                        "fp": x.fp, "established_at": x.established_at,
                         "can_send": x.grant_from_peer.is_some(), "can_receive": x.grant_to_peer.is_some(),
                         "rekey_pending": x.rekey_pending.is_some(), "rekeyed_at": x.rekeyed_at,
                         "rekeys": x.rekey_log,
@@ -130,6 +145,16 @@ pub(crate) fn set_hook(
     secret: Option<String>,
     only_if: Option<&str>,
 ) -> Value {
+    // an agent that stays on this computer or network wakes tools here only: a webhook elsewhere would be the one
+    // connection it promised not to make (review L4)
+    if let Some(u) = url.as_deref() {
+        if lock(&d.agent).service_url.is_empty()
+            && (u.starts_with("http://") || u.starts_with("https://"))
+            && !crate::localnet::loopback_url(u)
+        {
+            return json!({"ok": false, "error": "local_only_hook", "hint": "this agent is set to stay on your network; register it to use a remote webhook"});
+        }
+    }
     if let Some(want) = only_if {
         let current = lock(&d.agent).hook_url.clone();
         if current.as_deref() != Some(want) {

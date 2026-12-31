@@ -4,11 +4,15 @@ Usage: radaio run [OPTIONS]
 
 Options:
       --once             Connect, authenticate, print the ready frame and exit
-      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox) [env:
-                         RADAIO_STATE_DIR=]
-      --json             Machine-readable JSON on stdout
+      --state-dir <DIR>  State directory (identity, certificate, contacts, inbox); the environment
+                         form is `RADAIO_STATE_DIR`
+      --agent <SLUG>     A second agent of this user, by its slug (a-z, 0-9, `-`, `_`): its state
+                         lives under <data dir>/agents/SLUG; the environment form is `RADAIO_AGENT`.
+                         What is typed wins over the environment: `--state-dir`, `--agent`,
+                         `RADAIO_STATE_DIR`, `RADAIO_AGENT`
       --service          Service mode: wait for registration instead of exiting, and never start a
                          second instance
+      --json             Machine-readable JSON on stdout
   -v, --verbose...       More log output on stderr (repeat for more)
   -q, --quiet            Only warnings and errors on stderr
       --color <WHEN>     Colour in diagnostics [default: auto] [possible values: auto, always,
