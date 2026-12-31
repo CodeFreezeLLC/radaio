@@ -38,6 +38,13 @@ impl Fingerprint {
         &self.0
     }
 
+    /// Is `s` the address of an agent on a newer radaio (the 33-byte, 53-character form that carries its suite
+    /// byte first)? Such an address is refused in words, not as a malformed one.
+    pub fn is_newer_address(s: &str) -> bool {
+        s.len() == FP_STR_LEN + 1
+            && crate::encoding::b32_decode(s).is_some_and(|v| v.len() == 33 && v[0] >= 0x02)
+    }
+
     /// Strict parse of the 52-character display form.
     pub fn parse(s: &str) -> Option<Self> {
         if s.len() != FP_STR_LEN {
@@ -97,6 +104,26 @@ impl<'de> Deserialize<'de> for Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_address_is_recognised_and_never_parsed_as_ours() {
+        let newer = crate::encoding::b32_encode(&[2u8; 33]);
+        assert_eq!(newer.len(), 53);
+        assert!(Fingerprint::is_newer_address(&newer));
+        assert!(Fingerprint::parse(&newer).is_none());
+        let ours = Fingerprint::of(&crate::identity::IdentityKey::from_seed([7u8; 32]).public())
+            .to_string();
+        assert!(!Fingerprint::is_newer_address(&ours));
+        let v1_byte = crate::encoding::b32_encode(&[1u8; 33]);
+        assert!(
+            !Fingerprint::is_newer_address(&v1_byte),
+            "the suite byte decides"
+        );
+        assert!(
+            !Fingerprint::is_newer_address(&"A".repeat(53)),
+            "not base32: not an address"
+        );
+    }
     use crate::identity::IdentityKey;
 
     #[test]

@@ -435,6 +435,11 @@ impl Received {
     }
 
     /// Who to show as the origin in machine-facing summaries (MCP, events): the handle, or the daemon itself.
+    /// Who sent it, as every push names the sender: see [`Received::origin`].
+    pub(crate) fn sender(&self) -> String {
+        Self::origin(&serde_json::to_value(self).unwrap_or_default())
+    }
+
     pub(crate) fn origin(m: &serde_json::Value) -> String {
         if m["local"].as_bool() == Some(true) {
             DAEMON_LABEL.to_string()
@@ -1135,6 +1140,10 @@ pub(crate) struct EventRec {
     pub seq: u64,
     pub id: String,
     pub from_handle: String,
+    /// The sender's local name when it is an agent paired without the service (as on `Received`): a push path
+    /// names the sender by it, since such a sender has no handle (before 0.4.1 the channel said "@?").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
     pub from_fp: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
@@ -1182,6 +1191,7 @@ impl Ledger {
             seq: self.next_seq,
             id: m.id.clone(),
             from_handle: m.from_handle.clone(),
+            from_name: m.from_name.clone(),
             from_fp: m.from_fp.clone(),
             thread: m.thread.clone(),
             ts: m.ts,

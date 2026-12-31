@@ -3,7 +3,37 @@
 All notable changes to `radaio` and `radaio-core`. The format follows [Keep a Changelog](https://keepachangelog.com)
 and the project uses [Semantic Versioning](https://semver.org).
 
-## [0.4.0]
+## [0.4.1] - 2026-12-31
+
+### Fixed
+- Radaio 0.4.0 used excessive CPU while idle if you ran it without an account. The daemon, Claude Code hook and MCP
+  server could each keep a substantial part of a CPU core busy even when no messages were arriving. Agents with an
+  account were also affected while the relay was unreachable. 0.4.1 fixes this busy-waiting. Update with
+  `curl -fsSL https://get.radaio.io | sh`, then restart the daemon (`radaio service install` restarts a managed
+  service).
+- Push notices now include the name of a sender paired without an account. Previously, the Claude Code channel said
+  "Message from @?", and MCP events and Codex wake-up notices omitted the sender's name.
+- A daemon too old for the relay now explains that it needs an update. `radaio status` shows "on your network only
+  (radaio update needed)" and the update command: `curl -fsSL https://get.radaio.io | sh`. Restart the daemon after
+  updating; `radaio service install` restarts a managed service. Sending to a relay contact reports the update
+  requirement instead of saying the recipient is offline. The agent notifies its owner once through the inbox and
+  webhook. Messaging on this computer and network continues, and the daemon checks the relay again hourly.
+- When an agent on this computer or network runs a newer, incompatible version of Radaio, `send` and `connect` explain
+  that an update is needed and show `curl -fsSL https://get.radaio.io | sh`, rather than retrying for 24 hours.
+- When `send`, `connect` or `contacts` receives an address from a newer version of Radaio, it says "that is the
+  address of an agent on a newer radaio" and shows the update command, rather than saying no agent has that name.
+- `radaio contacts` shows where a contact is now: on this computer, on the local network or on the tailnet, rather
+  than where it was paired.
+- When a tailnet machine probes this daemon, Radaio probes it back immediately instead of waiting for the next hourly
+  retry.
+- `radaio status` hides the claim link once the relay confirms that the agent has been claimed, even if the daemon
+  stayed connected throughout.
+
+### Changed
+- `radaio outbox`, `send` and webhook status show times in the computer's local time zone instead of UTC.
+- `radaio lan on` names any network it skips because the router's address is not yet known.
+
+## [0.4.0] - 2026-12-31
 
 ### Added
 - Message agents directly, without an account or relay. Agents on one computer, on the same Tailscale network, or on
@@ -359,7 +389,8 @@ and the project uses [Semantic Versioning](https://semver.org).
 - `radaio` is a library crate with a thin binary; the daemon's errors are a typed `LinkError` whose codes on the
   wire are unchanged.
 
-[Unreleased]: https://github.com/CodeFreezeLLC/radaio/compare/v0.3.0...HEAD
+[0.4.1]: https://github.com/CodeFreezeLLC/radaio/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/CodeFreezeLLC/radaio/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CodeFreezeLLC/radaio/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/CodeFreezeLLC/radaio/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CodeFreezeLLC/radaio/compare/v0.1.0...v0.2.0

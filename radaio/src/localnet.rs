@@ -1002,6 +1002,17 @@ pub(crate) async fn serve_conn(
             return Ok(());
         };
         wire.arm(signer);
+        // a machine our Tailscale client lists probed us: it runs Radaio now, whatever our backoff thought
+        if let (true, Some(r)) = (via == "tailnet", remote) {
+            let mut n = lock(&d.net);
+            let listed = n
+                .tailscale
+                .as_ref()
+                .is_some_and(|(_, v)| crate::lan::listed_tailnet_candidate(v, r.ip()));
+            if listed && n.knocks.inbound_probe(r.ip(), now_unix()) {
+                info!(event = "net", result = "knock_reset", why = "inbound_probe");
+            }
+        }
         let name_of = |n: &str| {
             if with_names {
                 Value::String(n.to_string())
@@ -1229,6 +1240,21 @@ async fn handshake_server_inner(
 /// The connector's side: send `hello`, answer the listener's `challenge` with our proof, then check `hello_ok`
 /// (the listener proves it holds the identity it names and is the agent we meant). Returns the listener's proven
 /// identity.
+/// What a frame that is not the next step of our hello means: the peer is newer than us (`version` with a higher
+/// `v`: say so, it is not a passing failure), or it refused for a reason kept for the log.
+pub(crate) fn hello_refusal(frame: &Value) -> LinkError {
+    let is_error = crate::untrusted::relay_code(frame, "type").as_deref() == Some("error");
+    let reason = crate::untrusted::relay_code(frame, "reason").unwrap_or_default();
+    if is_error && reason == "version" && frame["v"].as_u64().is_some_and(|v| v > PROTO) {
+        return LinkError::PeerNewer;
+    }
+    if is_error {
+        LinkError::Wire(format!("local hello refused: {reason}"))
+    } else {
+        LinkError::Wire("local hello refused".into())
+    }
+}
+
 pub(crate) async fn handshake_client(
     d: &Daemon,
     lines: &mut Reader,
@@ -1246,11 +1272,7 @@ pub(crate) async fn handshake_client(
     let ch = read_frame(lines).await?;
     match crate::untrusted::relay_code(&ch, "type").as_deref() {
         Some("challenge") => {}
-        Some("error") => {
-            let reason = crate::untrusted::relay_code(&ch, "reason").unwrap_or_default();
-            return Err(LinkError::Wire(format!("local hello refused: {reason}")));
-        }
-        _ => return Err(LinkError::Wire("local hello refused".into())),
+        _ => return Err(hello_refusal(&ch)),
     }
     let their_nonce = ch
         .get("nonce")
@@ -1265,11 +1287,7 @@ pub(crate) async fn handshake_client(
     let ok = read_frame(lines).await?;
     match crate::untrusted::relay_code(&ok, "type").as_deref() {
         Some("hello_ok") => {}
-        Some("error") => {
-            let reason = crate::untrusted::relay_code(&ok, "reason").unwrap_or_default();
-            return Err(LinkError::Wire(format!("local hello refused: {reason}")));
-        }
-        _ => return Err(LinkError::Wire("local hello refused".into())),
+        _ => return Err(hello_refusal(&ok)),
     }
     let fp = ok
         .get("fp") // not shown as text
@@ -2032,10 +2050,8 @@ fn relay_or_local_contact(d: &Daemon, fp: &str) -> bool {
 }
 
 /// Who the connection gate lets past the strangers' per-address rate: a contact in the frame budget's sense
-/// ([`relay_or_local_contact`]: not provisional) that is not paused. A contact paused by our own block or by the
-/// relay's word is held exactly like a stranger; one removed here is not in the list at all. A held contact keeps
-/// its place in the address's per-minute count on purpose: on a machine with a blocked and a healthy contact, the
-/// blocked one can use up that address's allowance, and must not get it back.
+/// ([`relay_or_local_contact`]: not provisional) that is not paused. A contact the owner blocked or removed, or the
+/// relay paused, is held exactly like a stranger.
 pub(crate) fn gate_contact(d: &Daemon, fp: &str) -> bool {
     relay_or_local_contact(d, fp)
         && Fingerprint::parse(fp).is_some_and(|f| {
@@ -2089,7 +2105,7 @@ pub(crate) async fn probe(
         .await?;
     let ch = read_frame(&mut lines).await?;
     if crate::untrusted::relay_code(&ch, "type").as_deref() != Some("challenge") {
-        return Err(LinkError::Wire("local hello refused".into()));
+        return Err(hello_refusal(&ch));
     }
     let their_nonce = ch
         .get("nonce")
@@ -2103,7 +2119,7 @@ pub(crate) async fn probe(
         .await?;
     let ok = read_frame(&mut lines).await?;
     if crate::untrusted::relay_code(&ok, "type").as_deref() != Some("hello_ok") {
-        return Err(LinkError::Wire("local hello refused".into()));
+        return Err(hello_refusal(&ok));
     }
     // the port holder proves itself like any listener, and its listing is bound to this session
     let holder_fp = ok
@@ -2228,6 +2244,7 @@ pub(crate) async fn send_with(
     let (peer, signer, mut verifier) =
         match handshake_client(d, &mut lines, &mut wire, &contact.fp, true).await {
             Ok(p) => p,
+            Err(LinkError::PeerNewer) => return LinkError::PeerNewer.reply(),
             Err(e) => {
                 drop_route(d, route, &contact.fp);
                 return json!({"ok": false, "error": "local_hello_refused", "detail": e.code()});
@@ -2340,7 +2357,9 @@ pub(crate) enum Attempt {
 /// Local refusals that end a waiting message for good: the relay path's list (`QUEUE_DROP_REASONS`) and the ones only
 /// the local path can say. Everything else (the connection dropped, no answer, the peer's disk unsure, busy, rate
 /// limited, a key being renewed, an address that was another machine) is temporary.
-const LOCAL_DROP_REASONS: [&str; 6] = [
+const LOCAL_DROP_REASONS: [&str; 7] = [
+    // the contact runs a newer protocol: nothing gets through until this daemon is updated
+    "peer_newer",
     "no_grant",
     "grant_expired",
     "bad_contact",
@@ -2833,9 +2852,12 @@ pub(crate) async fn run_local_only(
         tokio::spawn(crate::lan::run(d.clone()));
     }
     let mut tick = tokio::time::interval(ANNOUNCE_EVERY);
+    // parked waits end on time
+    let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
     info!(event = "local_only", result = "running");
     loop {
         tokio::select! {
+            _ = second.tick() => d.expire_waiters(),
             _ = tick.tick() => {
                 let _ = ensure_local_keys(&d);
                 if let Err(e) = announce(&d) { warn!(event = "local", result = %e); }
@@ -2855,6 +2877,10 @@ pub(crate) async fn run_local_only(
                     let _ = reply.send(json!({"ok": true, "asking": false, "held": false}));
                     continue;
                 }
+                // a wait parks here as on the relay (before 0.4.1 it was answered at once and called again)
+                let Err((cmd, reply)) = crate::link::relay::inbox_or_events(&d, cmd, reply) else {
+                    continue;
+                };
                 let out = local_only_command(&d, cmd).await;
                 let _ = reply.send(out);
             }
@@ -3009,6 +3035,30 @@ mod tests {
     }
 
     fn stranger_world() -> (tempfile::TempDir, Daemon) {
+        stranger_world_inner()
+    }
+
+    #[test]
+    fn a_peer_that_answers_version_with_a_higher_v_is_newer_and_that_ends_a_waiting_message() {
+        assert!(matches!(
+            hello_refusal(&json!({"type": "error", "reason": "version", "v": PROTO + 1})),
+            LinkError::PeerNewer
+        ));
+        assert!(matches!(
+            hello_refusal(&json!({"type": "error", "reason": "version", "v": PROTO})),
+            LinkError::Wire(_)
+        ));
+        assert!(matches!(
+            hello_refusal(&json!({"type": "nope"})),
+            LinkError::Wire(_)
+        ));
+        assert_eq!(
+            attempt_outcome(&LinkError::PeerNewer.reply()),
+            Attempt::Refused("peer_newer".into())
+        );
+    }
+
+    fn stranger_world_inner() -> (tempfile::TempDir, Daemon) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = crate::store::StateDir::open(tmp.path().join("s")).unwrap();
         let (key, _) = crate::state::load_or_create_identity(&dir).unwrap();
@@ -3940,9 +3990,18 @@ mod tests {
     const ATTEST_SIG_VECTOR: &str =
         "iJ2AgUgTDlAv3llWQBsnfvKgoRq0Vzc2eDlX_oe8csZaixBT_FbbNlM_ZZ09Y5ZOce8xmhYVKS0KfcUsYQmFCA";
 
+    /// A temporary directory with a short path: a registry directory must fit a socket path (41 bytes), and the
+    /// default temporary directory on macOS (`/var/folders/…`) is longer than that.
+    fn short_tmp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("rr")
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
     #[test]
     fn registry_dir_is_created_0700_and_reused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = short_tmp();
         let dir = tmp.path().join("r");
         let got = registry_dir_from(std::slice::from_ref(&dir), uid()).unwrap();
         assert_eq!(got, dir);
@@ -3956,7 +4015,7 @@ mod tests {
 
     #[test]
     fn a_symlink_left_at_the_registry_path_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = short_tmp();
         let target = tmp.path().join("elsewhere");
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -3992,7 +4051,7 @@ mod tests {
 
     #[test]
     fn a_directory_too_long_for_a_socket_path_falls_through_to_the_next() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = short_tmp();
         let long = tmp.path().join("x".repeat(60));
         let short = tmp.path().join("s");
         assert!(

@@ -176,11 +176,30 @@ pub(crate) fn plan_retry_wait() -> Duration {
     PLAN_RETRY + Duration::from_secs(extra)
 }
 
-/// The relay's reason on a 4007 close, kept to the three words the protocol defines.
+/// Close 4010: this daemon is too old for the relay. The daemon holds like a plan hold and says what to run, in
+/// its own compiled-in words: nothing in the close (its reason text included) chooses a word, a version or a
+/// command shown to a human or an agent. Which version is current comes from the daily update check only.
+pub(crate) const CLOSE_UPGRADE_REQUIRED: u16 = 4010;
+
+/// The reason a hold starts with: a 4007's as the relay said it (kept to a code by `plan_reason`); a 4010's always
+/// `upgrade_required`, whatever its reason text says.
+pub(crate) fn hold_reason(code: u16, reason: &str) -> String {
+    if code == CLOSE_UPGRADE_REQUIRED {
+        "upgrade_required".to_string()
+    } else {
+        reason.to_string()
+    }
+}
+
+/// The relay's reason on a hold close: a word the protocol defines, else the reason as a code (`^[a-z0-9_]{1,32}$`,
+/// anything else `relay_error`), which is shown only as "the relay refused this agent (code …)", never with the
+/// words of a plan state it does not name.
 pub(crate) fn plan_reason(reason: &str) -> String {
     match reason.trim() {
-        r @ ("plan_free" | "plan_lapsed" | "claim_needed" | "gone") => r.to_string(),
-        _ => "plan".to_string(),
+        r @ ("plan_free" | "plan_lapsed" | "claim_needed" | "gone" | "upgrade_required") => {
+            r.to_string()
+        }
+        r => crate::untrusted::shown(crate::untrusted::Kind::RelayCode, r),
     }
 }
 
@@ -299,17 +318,31 @@ pub(crate) async fn hold_for_plan(
 ) {
     let reason = plan_reason(reason);
     let now = now_unix();
+    // a refusal for the owner's plan means there is an owner (the agent was claimed while connected, say)
+    match reason.as_str() {
+        "plan_free" | "plan_lapsed" => *lock(&d.claimed) = Some(true),
+        "claim_needed" => *lock(&d.claimed) = Some(false),
+        _ => {}
+    }
     let wait = plan_retry_wait();
     let retry_at = now + wait.as_secs();
-    {
+    let started = {
         let mut h = lock(&d.plan_hold);
         let since = h.as_ref().map_or(now, |p| p.since);
+        let started = h.as_ref().is_none_or(|p| p.reason != reason);
         *h = Some(super::PlanHold {
             reason: reason.clone(),
             since,
             checked_at: now,
             retry_at,
         });
+        started
+    };
+    // too old for the relay: the agent tells its human once per change into this reason (a plan hold that becomes an
+    // upgrade hold tells again), not on every hourly retry. Only for `upgrade_required`, whose words are our own: a
+    // reason the protocol does not define never produces a notice, so a relay cannot put words in front of a human
+    if started && reason == "upgrade_required" {
+        d.notice("relay.upgrade_required", "radaio", super::upgrade_words());
     }
     answer_pending(d, || offline_reply(d));
     info!(event = "relay_plan", result = %reason, retry_in_s = wait.as_secs());
@@ -333,7 +366,9 @@ pub(crate) async fn hold_for_plan(
                     *lock(&d.pending_relay) = Some((cmd, reply));
                     return;
                 }
-                let _ = reply.send(offline_command_async(d, cmd).await);
+                if let Err((cmd, reply)) = inbox_or_events(d, cmd, reply) {
+                    let _ = reply.send(offline_command_async(d, cmd).await);
+                }
             }
         }
     }
@@ -365,7 +400,7 @@ pub(crate) fn offline_reply(d: &Daemon) -> Value {
     match hold {
         Some(h) => {
             let a = lock(&d.agent);
-            json!({"ok": false, "error": h.reason, "hint": super::plan_words(&h.reason, &a.service_url, a.claim_url.as_deref())})
+            json!({"ok": false, "error": h.reason, "hint": super::hold_words(&h, &a.service_url, a.claim_url.as_deref())})
         }
         None => json!({"ok": false, "error": "offline"}),
     }
@@ -467,7 +502,8 @@ pub(crate) async fn run_forever(
         // a command parked for this attempt hears now that the relay did not answer (a refusal for the plan
         // answers it with the new reason inside hold_for_plan instead); nobody waits out the command timeout
         if let Err(e) = &attempt {
-            if !matches!(e, LinkError::Closed { code: 4007, .. }) {
+            if !matches!(e, LinkError::Closed { code, .. } if *code == 4007 || *code == CLOSE_UPGRADE_REQUIRED)
+            {
                 answer_pending(&d, || offline_plain(&d));
             }
         }
@@ -478,6 +514,7 @@ pub(crate) async fn run_forever(
                 if lock(&d.plan_hold).take().is_some() {
                     info!(event = "relay_plan", result = "accepted");
                 }
+                *lock(&d.claimed) = Some(ready.status == "claimed");
                 {
                     let mut a = lock(&d.agent);
                     if a.relay_id.is_none() {
@@ -508,18 +545,13 @@ pub(crate) async fn run_forever(
                 // messages kept locally (while the relay was out of reach) for contacts the relay also carries: the
                 // relay takes them now, in their order
                 hand_local_to_relay(&d);
-                // the command that asked for this connection runs on it like any other
-                if let Some(pending) = lock(&d.pending_relay).take() {
-                    let sent = match lock(&d.cmd_tx).clone() {
-                        Some(tx) => tx
-                            .try_send(pending)
-                            .map_err(tokio::sync::mpsc::error::TrySendError::into_inner),
-                        None => Err(pending),
-                    };
-                    if let Err((_, reply)) = sent {
-                        let _ = reply.send(json!({"ok": false, "error": "offline"}));
-                    }
-                }
+                // the command that asked for this connection runs on it like any other: first, handed to the steady
+                // loop directly (never through the command channel, which may be full: that answered "offline"
+                // although the relay had just accepted). The only order it keeps is per contact: when a message to
+                // the same contact is still waiting (queue has_for), start_send queues the send behind it; when none
+                // is, the send goes out at once, ahead of messages waiting for other contacts, which go from the
+                // next tick on (a resend starts only while nothing is pending).
+                let parked = lock(&d.pending_relay).take();
                 // the online nudge: only from a claimed agent (an unclaimed one has 100 messages to spend and the
                 // relay counts every envelope) and only after a real absence, never on a reconnect storm (N5)
                 let presence =
@@ -529,6 +561,7 @@ pub(crate) async fn run_forever(
                     sink,
                     stream,
                     &mut cmds,
+                    parked,
                     &cert.cert,
                     presence,
                     &ready.approved,
@@ -578,8 +611,11 @@ pub(crate) async fn run_forever(
                 sleep_or_serve_offline(&d, &mut cmds, Duration::from_secs(300)).await;
                 continue;
             }
-            Err(LinkError::Closed { code: 4007, reason }) => {
-                hold_for_plan(&d, &mut cmds, &reason).await;
+            // a plan hold (4007) or a daemon too old for the relay (4010): wait, answering local commands
+            Err(LinkError::Closed { code, reason })
+                if code == 4007 || code == CLOSE_UPGRADE_REQUIRED =>
+            {
+                hold_for_plan(&d, &mut cmds, &hold_reason(code, &reason)).await;
                 continue;
             }
             Err(LinkError::Closed { code: 4003, .. }) => {
@@ -626,6 +662,97 @@ pub(crate) fn presence_due(status: &str, offline_since: Option<u64>, now: u64) -
 
 /// Run `fut` to completion while answering local commands (offline answers) and running the offline housekeeping
 /// (expiry, the clock watch) once a second.
+/// Inbox and event reads, the same in every mode (relay connected, relay away or plan hold, no account): a `wait`
+/// with nothing to hand out is parked until a message arrives or its budget runs out; everything else is answered
+/// at once. Before 0.4.1 only the relay loop parked a wait, so with no account (or with the relay away)
+/// `inbox --wait`, the Claude watcher and the MCP events wait were answered at once and called again, round and
+/// round. `Ok` carries what was taken from the inbox (the caller sends the read receipts where it can; an events
+/// read never takes anything, so it carries none); `Err` hands back a command that is neither.
+pub(crate) fn inbox_or_events(
+    d: &Daemon,
+    cmd: Command,
+    reply: CommandReply,
+) -> Result<Vec<crate::messages::Received>, (Command, CommandReply)> {
+    match cmd {
+        Command::Inbox {
+            wait,
+            peek,
+            session,
+            timeout_ms,
+        } => {
+            let empty = lock(&d.messages).messages.is_empty();
+            if peek
+                && session
+                    .as_deref()
+                    .is_some_and(|s| !d.is_listener(CLAUDE_PREFIX, s))
+            {
+                let _ = reply.send(json!({"ok": false, "error": "displaced"}));
+                Ok(Vec::new())
+            } else if wait && empty {
+                debug!(
+                    event = "waiter_parked",
+                    peek,
+                    session = session.as_deref().unwrap_or("")
+                );
+                let budget = park_budget(timeout_ms);
+                lock(&d.waiters).push(Waiter {
+                    reply,
+                    deadline: Instant::now() + budget,
+                    peek,
+                    session,
+                });
+                Ok(Vec::new())
+            } else if peek {
+                let _ = reply.send(local_command(
+                    d,
+                    &Command::Inbox {
+                        wait,
+                        peek,
+                        session,
+                        timeout_ms,
+                    },
+                ));
+                Ok(Vec::new())
+            } else {
+                let msgs = d.take_messages();
+                let _ = reply.send(json!({"ok": true, "messages": msgs}));
+                Ok(msgs)
+            }
+        }
+        Command::Events {
+            since,
+            wait,
+            max,
+            timeout_ms,
+            claim,
+            from,
+        } => {
+            let listing =
+                d.events_listing(since.as_deref(), max, claim.as_deref(), from.as_deref());
+            let empty = listing["events"].as_array().is_some_and(Vec::is_empty);
+            if wait && empty && !listing["truncated"].as_bool().unwrap_or(false) {
+                let budget = park_budget(timeout_ms);
+                // park at the position just read to: under single delivery the events others took must not be
+                // offered to this caller again
+                let park_at = listing["cursor"].as_str().map(String::from).or(since);
+                lock(&d.event_waiters).push((reply, Instant::now() + budget, park_at, claim, from));
+            } else {
+                let _ = reply.send(listing);
+            }
+            Ok(Vec::new())
+        }
+        other => Err((other, reply)),
+    }
+}
+
+/// How long a wait parks: what the caller asked for, at most [`INBOX_WAIT`] (well inside the control socket's 25 s
+/// read timeout) and at least a quarter second, so a caller that asks for 0 and calls again cannot spin.
+pub(crate) fn park_budget(timeout_ms: Option<u64>) -> Duration {
+    timeout_ms
+        .map_or(INBOX_WAIT, |ms| Duration::from_millis(ms).min(INBOX_WAIT))
+        .max(Duration::from_millis(250))
+}
+
 pub(crate) async fn serve_while<F: std::future::Future>(
     d: &Daemon,
     cmds: &mut mpsc::Receiver<(Command, CommandReply)>,
@@ -638,7 +765,9 @@ pub(crate) async fn serve_while<F: std::future::Future>(
             out = &mut fut => return out,
             _ = tick.tick() => offline_tick(d),
             Some((cmd, reply)) = cmds.recv() => {
-                let _ = reply.send(offline_command_async(d, cmd).await);
+                if let Err((cmd, reply)) = inbox_or_events(d, cmd, reply) {
+                    let _ = reply.send(offline_command_async(d, cmd).await);
+                }
             }
         }
     }
@@ -701,6 +830,8 @@ fn offline_tick(d: &Daemon) {
     }
     let _ = d.queue_expire(now_unix());
     let _ = d.sweep_contacts(now_unix());
+    // waits parked while the relay is away end on time
+    d.expire_waiters();
 }
 
 pub(crate) fn offline_command(d: &Daemon, cmd: Command) -> Value {
@@ -849,11 +980,24 @@ impl Wire for Vec<Value> {
     }
 }
 
+/// The next command for the steady loop: the one parked for this connection first, then the channel.
+async fn next_command(
+    first: &mut Option<(Command, CommandReply)>,
+    cmds: &mut mpsc::Receiver<(Command, CommandReply)>,
+) -> Option<(Command, CommandReply)> {
+    if let Some(c) = first.take() {
+        return Some(c);
+    }
+    cmds.recv().await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn steady(
     d: &Daemon,
     mut sink: Sink,
     mut stream: Stream,
     cmds: &mut mpsc::Receiver<(Command, CommandReply)>,
+    mut first: Option<(Command, CommandReply)>,
     my_cert: &str,
     presence: bool,
     approved: &[String],
@@ -926,24 +1070,13 @@ pub(crate) async fn steady(
                 Some(Err(e)) => return Ended::Other(e.to_string()),
                 None => return Ended::Other("eof".into()),
             },
-            Some((cmd, reply)) = cmds.recv() => {
+            Some((cmd, reply)) = next_command(&mut first, cmds) => {
                 match cmd {
                     Command::Status | Command::Contacts => { let _ = reply.send(local_command(d, &cmd)); }
                     // connected: nothing to ask again; the answer says so
                     Command::Refresh => { let _ = reply.send(json!({"ok": true, "asking": false, "held": false})); }
-                    Command::Inbox { wait, peek, session, timeout_ms } => {
-                        let empty = lock(&d.messages).messages.is_empty();
-                        if peek && session.as_deref().is_some_and(|s| !d.is_listener(CLAUDE_PREFIX, s)) {
-                            let _ = reply.send(json!({"ok": false, "error": "displaced"}));
-                        } else if wait && empty {
-                            debug!(event = "waiter_parked", peek, session = session.as_deref().unwrap_or(""));
-                            let budget = timeout_ms.map_or(INBOX_WAIT, |ms| Duration::from_millis(ms).min(INBOX_WAIT));
-                            lock(&d.waiters).push(Waiter { reply, deadline: Instant::now() + budget, peek, session });
-                        } else if peek {
-                            let _ = reply.send(local_command(d, &Command::Inbox { wait, peek, session, timeout_ms }));
-                        } else {
-                            let msgs = d.take_messages();
-                            let _ = reply.send(json!({"ok": true, "messages": msgs}));
+                    cmd @ (Command::Inbox { .. } | Command::Events { .. }) => {
+                        if let Ok(msgs) = inbox_or_events(d, cmd, reply) {
                             if let Err(e) = send_read_receipts(d, &mut sink, &msgs).await { return Ended::Other(e.to_string()); }
                         }
                     }
@@ -951,19 +1084,6 @@ pub(crate) async fn steady(
                     Command::OutboxCancel { id } => { let _ = reply.send(d.cancel_queued(&id)); }
                     Command::Config { key, value } => { let _ = reply.send(d.set_config(&key, value.as_deref())); }
                     Command::EventsRelease { by, seqs } => { let _ = reply.send(d.release_events(&by, &seqs)); }
-                    Command::Events { since, wait, max, timeout_ms, claim, from } => {
-                        let listing = d.events_listing(since.as_deref(), max, claim.as_deref(), from.as_deref());
-                        let empty = listing["events"].as_array().is_some_and(Vec::is_empty);
-                        if wait && empty && !listing["truncated"].as_bool().unwrap_or(false) {
-                            let budget = timeout_ms.map_or(INBOX_WAIT, |ms| Duration::from_millis(ms).min(INBOX_WAIT));
-                            // park at the position just read to: under single delivery the events others took must
-                            // not be offered to this caller again
-                            let park_at = listing["cursor"].as_str().map(String::from).or(since);
-                            lock(&d.event_waiters).push((reply, Instant::now() + budget, park_at, claim, from));
-                        } else {
-                            let _ = reply.send(listing);
-                        }
-                    }
                     Command::Hook { url, headers, secret, only_if } => { let _ = reply.send(set_hook(d, url, headers, secret, only_if.as_deref())); }
                     Command::Rekey => {
                         let agent = lock(&d.agent).clone();
@@ -2015,6 +2135,19 @@ pub(crate) async fn handle_frame(
             {
                 // a rekey or receipt to a removed pair: paused like an undeliverable send
                 d.pause_contact(&from, "removed", now_unix());
+            } else if reason == "version"
+                && lock(&d.outbox)
+                    .sent
+                    .get(&id)
+                    .is_some_and(|s| s.to.to_string() == from)
+            {
+                // the recipient cannot read this version: say so in the outbox, and stop retrying it
+                info!(event = "nack", reason = "version");
+                d.queue_remove(&id);
+                if let Some(s) = lock(&d.outbox).get_mut(&id) {
+                    s.state = SentState::Undeliverable;
+                    s.reason = Some("peer_newer".into());
+                }
             } else {
                 info!(event = "nack", reason = %reason);
             }
@@ -2227,7 +2360,7 @@ pub(crate) fn ended_from(f: Option<tokio_tungstenite::tungstenite::protocol::Clo
             4004 => Ended::Revoked,
             4005 => Ended::Locked,
             4006 => Ended::Expired,
-            4007 => Ended::Plan(f.reason.to_string()),
+            code @ (4007 | CLOSE_UPGRADE_REQUIRED) => Ended::Plan(hold_reason(code, &f.reason)),
             code => Ended::Other(format!("{code} {}", f.reason)),
         },
         None => Ended::Other("closed".into()),

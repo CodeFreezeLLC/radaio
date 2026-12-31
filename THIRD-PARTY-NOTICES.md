@@ -1,7 +1,7 @@
 # Third-party notices
 The radaio endpoint binaries are built from the Rust crates below. Each is used under the license its authors chose; the license texts follow the list, each printed once with the crates it covers. radaio itself is Apache-2.0 (see LICENSE and NOTICE).
 
-200 crates.
+202 crates.
 
 ## Crates
 
@@ -91,6 +91,8 @@ The radaio endpoint binaries are built from the Rust crates below. Each is used 
 | inout | 0.2.6 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | [LICENSE-APACHE](#text-6aed14a79871), [LICENSE-MIT](#text-a07fcacc3c60) |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 | https://github.com/polyfill-rs/is_terminal_polyfill | [LICENSE-APACHE](#text-a8ad31b1c3f4), [LICENSE-MIT](#text-6efb0476a1cc) |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa | [LICENSE-APACHE](#text-b30df9a48463), [LICENSE-MIT](#text-23f18e03dc49) |
+| jiff | 0.2.46 | Unlicense OR MIT | https://github.com/BurntSushi/jiff | [COPYING](#text-01c266bced4a), [LICENSE-MIT](#text-0f96a83840e1) |
+| jiff-core | 0.1.8 | Unlicense OR MIT | https://github.com/BurntSushi/jiff | [COPYING](#text-01c266bced4a), [LICENSE-MIT](#text-0f96a83840e1) |
 | jobserver | 0.1.36 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs | [LICENSE-APACHE](#text-143368af9701), [LICENSE-MIT](#text-378f5840b258) |
 | keccak | 0.2.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/sponges | [LICENSE-APACHE](#text-6aed14a79871), [LICENSE-MIT](#text-8c7516d4b27b) |
 | kem | 0.3.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits | [LICENSE-APACHE](#text-f25e815326bb), [LICENSE-MIT](#text-d2e7ec5355c9) |
@@ -212,7 +214,7 @@ The radaio endpoint binaries are built from the Rust crates below. Each is used 
 
 ### COPYING <a id="text-01c266bced4a"></a>
 
-Applies to: aho-corasick 1.1.5, memchr 2.8.4
+Applies to: aho-corasick 1.1.5, jiff 0.2.46, jiff-core 0.1.8, memchr 2.8.4
 
 ```
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -6938,7 +6940,7 @@ THE SOFTWARE.
 
 ### LICENSE-MIT <a id="text-0f96a83840e1"></a>
 
-Applies to: aho-corasick 1.1.5, memchr 2.8.4
+Applies to: aho-corasick 1.1.5, jiff 0.2.46, jiff-core 0.1.8, memchr 2.8.4
 
 ```
 The MIT License (MIT)

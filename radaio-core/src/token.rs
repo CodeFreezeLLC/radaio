@@ -415,7 +415,33 @@ fn split(raw: &str) -> Result<Split, TokenError> {
     split_max(raw, MAX_TOKEN_LEN)
 }
 
+/// Does this payload (b64url JSON) name a protocol version other than ours? Read before any other check, so a
+/// newer token is refused as `Version`, not as too long, misshapen or unparsable. Bounded: a payload over 16 KiB is
+/// not looked into.
+pub fn foreign_version(payload_b64: &str) -> bool {
+    if payload_b64.len() > 16 * 1024 {
+        return false;
+    }
+    b64_decode(payload_b64)
+        .and_then(|p| payload_version(&p))
+        .is_some_and(|v| v != PROTOCOL_VERSION)
+}
+
+/// The payload's `v`, when there is exactly one and it is an integer. A duplicated `v` is not a version answer
+/// (serde refuses a duplicate field here, whatever order the duplicates come in), so the strict parse refuses the
+/// payload as `Parse`, as the service does.
+pub(crate) fn payload_version(payload: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct VersionOnly {
+        v: Option<u64>,
+    }
+    serde_json::from_slice::<VersionOnly>(payload).ok()?.v
+}
+
 fn split_max(raw: &str, max: usize) -> Result<Split, TokenError> {
+    if foreign_version(raw.split('.').next().unwrap_or("")) {
+        return Err(TokenError::Version);
+    }
     if raw.len() > max {
         return Err(TokenError::TooLong);
     }
@@ -433,6 +459,10 @@ fn split_max(raw: &str, max: usize) -> Result<Split, TokenError> {
 fn parse_strict<T: DeserializeOwned>(payload: &[u8]) -> Result<T, TokenError> {
     if std::str::from_utf8(payload).is_err() {
         return Err(TokenError::Parse);
+    }
+    // the version before the strict shape: a newer token's new fields must not hide what it is
+    if payload_version(payload).is_some_and(|v| v != PROTOCOL_VERSION) {
+        return Err(TokenError::Version);
     }
     serde_json::from_slice(payload).map_err(|_| TokenError::Parse)
 }
@@ -694,6 +724,42 @@ pub fn verify_opproof(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_token_of_another_version_is_refused_as_version_before_length_shape_or_fields() {
+        let (a, b) = (key(1), key(2));
+        let now = 1_000;
+        let mut claims = serde_json::to_value(contact(&a, &b, now, now + 100)).unwrap();
+        claims["v"] = serde_json::json!(2);
+        claims["new_field"] = serde_json::json!("a newer token has fields we do not know");
+        let payload = crate::encoding::b64_encode(&serde_json::to_vec(&claims).unwrap());
+        // a newer signature is wider than ours, and the whole token longer than our cap
+        for sig_len in [64usize, 3373] {
+            let tok = format!(
+                "{payload}.{}",
+                crate::encoding::b64_encode(&vec![0u8; sig_len])
+            );
+            assert!(
+                matches!(
+                    verify_contact(&tok, None, None, now),
+                    Err(TokenError::Version)
+                ),
+                "sig {sig_len}"
+            );
+        }
+        assert!(foreign_version(&payload));
+        // a duplicated `v`, in either order, is not a version answer: the strict parse refuses it as Parse
+        for dup in [r#"{"v":2,"v":1}"#, r#"{"v":1,"v":2}"#] {
+            assert!(
+                !foreign_version(&crate::encoding::b64_encode(dup.as_bytes())),
+                "{dup}"
+            );
+        }
+        claims["v"] = serde_json::json!(1);
+        assert!(!foreign_version(&crate::encoding::b64_encode(
+            &serde_json::to_vec(&claims).unwrap()
+        )));
+    }
+
     fn key(n: u8) -> IdentityKey {
         IdentityKey::from_seed([n; 32])
     }
@@ -856,15 +922,31 @@ mod tests {
             TokenError::Parse
         );
         let good = serde_json::to_string(&contact(&a, &b, 1000, 4600)).unwrap();
-        let dup = good.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
-        let raw = encode(
-            dup.as_bytes(),
-            &a.sign(&TokenType::Contact.domain(), dup.as_bytes()),
-        );
-        assert_eq!(
-            verify_contact(&raw, None, None, 2000).unwrap_err(),
-            TokenError::Parse
-        );
+        // a duplicated `v` with different values, in either order (serde would keep the last one, so `1,2` would
+        // read as a newer version and `2,1` as ours), and `v` as a string: all refused as Parse, never as Version
+        for v in [
+            r#""v":1,"v":1"#,
+            r#""v":1,"v":2"#,
+            r#""v":2,"v":1"#,
+            r#""v":"1""#,
+            r#""v":"2""#,
+        ] {
+            let bad = good.replacen("\"v\":1", v, 1);
+            assert_ne!(bad, good);
+            let raw = encode(
+                bad.as_bytes(),
+                &a.sign(&TokenType::Contact.domain(), bad.as_bytes()),
+            );
+            assert_eq!(
+                verify_contact(&raw, None, None, 2000).unwrap_err(),
+                TokenError::Parse,
+                "{v}"
+            );
+            assert!(
+                !foreign_version(&crate::encoding::b64_encode(bad.as_bytes())),
+                "{v}"
+            );
+        }
         let fl = good.replacen("\"exp\":4600", "\"exp\":4600.0", 1);
         let raw = encode(
             fl.as_bytes(),

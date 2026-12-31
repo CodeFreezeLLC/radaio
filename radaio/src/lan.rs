@@ -275,6 +275,8 @@ const MAX_LAST_ADDR: usize = 256;
 #[derive(Default, Debug)]
 pub(crate) struct Knocks {
     by_ip: HashMap<IpAddr, Knock>,
+    /// when an inbound probe last restarted an address's backoff (at most once a minute each)
+    inbound_reset_at: HashMap<IpAddr, u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -326,6 +328,27 @@ impl Knocks {
     /// `ip` answered, connected to us, or is asked for a waiting message: from the beginning.
     pub(crate) fn reset(&mut self, ip: IpAddr) {
         self.by_ip.remove(&ip);
+    }
+
+    /// A machine listed in our Tailscale client probed us (it may have got its Radaio daemon after we backed off):
+    /// its backoff starts over from the beginning (the whole count, on purpose: it answers now), at most once a
+    /// minute per address. Whether a reset happened.
+    pub(crate) fn inbound_probe(&mut self, ip: IpAddr, now: u64) -> bool {
+        if !self.by_ip.contains_key(&ip) {
+            return false;
+        }
+        if self
+            .inbound_reset_at
+            .get(&ip)
+            .is_some_and(|t| now.saturating_sub(*t) < 60)
+        {
+            return false;
+        }
+        self.inbound_reset_at
+            .retain(|_, t| now.saturating_sub(*t) < 60);
+        self.inbound_reset_at.insert(ip, now);
+        self.by_ip.remove(&ip);
+        true
     }
 }
 
@@ -1001,6 +1024,24 @@ pub(crate) async fn same_owner(d: &Daemon, ip: IpAddr) -> bool {
     whois_login(d, ip).await.as_deref() == Some(mine.as_str())
 }
 
+/// Where a contact is now, for `radaio contacts`: on this computer (its daemon is here), else where it last proved
+/// itself on the network. `None` when neither is known (the pairing's label stays).
+pub(crate) fn route_label(
+    fp: &str,
+    here: &std::collections::HashSet<String>,
+    last: &HashMap<String, (SocketAddr, &'static str)>,
+) -> Option<(String, String)> {
+    if here.contains(fp) {
+        return Some(("this computer".into(), "unix".into()));
+    }
+    let (addr, via) = last.get(fp)?;
+    match *via {
+        "lan" => Some((format!("this LAN, {}", addr.ip()), "lan".into())),
+        "tailnet" => Some((format!("the tailnet, {}", addr.ip()), "tailnet".into())),
+        _ => None,
+    }
+}
+
 /// Where a request over `via` from `remote` comes from, in the daemon's words (every request says where it comes
 /// from; the tailnet login is Tailscale's answer, never the peer's claim).
 pub(crate) async fn origin_text(d: &Daemon, via: &str, remote: Option<SocketAddr>) -> String {
@@ -1077,6 +1118,12 @@ pub(crate) fn set_lan(d: &Daemon, on: bool, ifname: Option<&str>) -> Value {
     };
     // a network whose router's address is not known yet cannot be answered for: its key is not final
     let pending = keys.iter().any(|k| gateway_pending(k));
+    // named in the reply: a network left out because its router is not known yet is not silently skipped
+    let waiting: Vec<String> = keys
+        .iter()
+        .filter(|k| gateway_pending(k))
+        .map(|k| display_key(k))
+        .collect();
     let keys: Vec<String> = keys.into_iter().filter(|k| !gateway_pending(k)).collect();
     if keys.is_empty() && pending {
         return json!({"ok": false, "error": "network_not_ready", "hint": "this network's router is not known yet; try again in a few seconds"});
@@ -1096,7 +1143,7 @@ pub(crate) fn set_lan(d: &Daemon, on: bool, ifname: Option<&str>) -> Value {
     save_networks(d);
     d.net_wake.notify_one();
     let shown: Vec<String> = keys.iter().map(|k| display_key(k)).collect();
-    json!({"ok": true, "lan": if on { "on" } else { "off" }, "networks": shown})
+    json!({"ok": true, "lan": if on { "on" } else { "off" }, "networks": shown, "waiting": waiting})
 }
 
 /// `radaio lan probe ADDRESS[:PORT]`: ask the machine at that address what agents it has, the way discovery does
@@ -1388,7 +1435,7 @@ pub(crate) fn knock_allowed(
         "tailnet" => n
             .tailscale
             .as_ref()
-            .is_some_and(|(_, v)| v.peers.iter().any(|p| p.ips.contains(&addr.ip()))),
+            .is_some_and(|(_, v)| listed_tailnet_candidate(v, addr.ip())),
         _ => false,
     }
 }
@@ -1603,12 +1650,25 @@ pub(crate) async fn run(d: Arc<Daemon>) {
 
 /// The tailnet machines to probe now: online, not an exit node or a tagged or shared one, not a phone or a TV, and
 /// (unless `all`, an explicit `connect`) not backing off after probes that found nobody. One address each.
+/// Could this tailnet machine run an agent? Not one the client marks to skip (an exit node, …), not a phone, tablet
+/// or TV. The one test for "a tailnet machine we would talk to": probes, knocks and the inbound-probe reset.
+pub(crate) fn tailnet_candidate(p: &TsPeer) -> bool {
+    !p.skip && !os_never_runs_radaio(&p.os)
+}
+
+/// Is `ip` an address of a tailnet machine we would talk to ([`tailnet_candidate`])?
+pub(crate) fn listed_tailnet_candidate(v: &TsView, ip: IpAddr) -> bool {
+    v.peers
+        .iter()
+        .any(|p| tailnet_candidate(p) && p.ips.contains(&ip))
+}
+
 fn tailnet_targets(d: &Daemon, v: &TsView, all: bool) -> Vec<SocketAddr> {
     let now = now_unix();
     let mut n = lock(&d.net);
     let mut out = Vec::new();
     for p in &v.peers {
-        if p.skip || os_never_runs_radaio(&p.os) {
+        if !tailnet_candidate(p) {
             continue;
         }
         let Some(ip) = p
@@ -1982,6 +2042,52 @@ mod knock_tests {
 #[cfg(test)]
 mod gateway_tests {
     use super::*;
+
+    #[test]
+    fn contacts_are_labelled_by_where_they_are_now() {
+        let here: std::collections::HashSet<String> = ["local".to_string()].into_iter().collect();
+        let mut last: HashMap<String, (SocketAddr, &'static str)> = HashMap::new();
+        last.insert(
+            "moved".into(),
+            ("100.64.0.9:47112".parse().unwrap(), "tailnet"),
+        );
+        last.insert(
+            "home".into(),
+            ("192.168.77.9:47112".parse().unwrap(), "lan"),
+        );
+        last.insert(
+            "local".into(),
+            ("192.168.77.9:47112".parse().unwrap(), "lan"),
+        );
+        assert_eq!(
+            route_label("moved", &here, &last),
+            Some(("the tailnet, 100.64.0.9".into(), "tailnet".into()))
+        );
+        assert_eq!(
+            route_label("home", &here, &last),
+            Some(("this LAN, 192.168.77.9".into(), "lan".into()))
+        );
+        assert_eq!(
+            route_label("local", &here, &last),
+            Some(("this computer".into(), "unix".into()))
+        );
+        assert_eq!(route_label("unknown", &here, &last), None);
+    }
+
+    #[test]
+    fn an_inbound_probe_restarts_a_backoff_at_most_once_a_minute() {
+        let ip: IpAddr = "100.64.0.9".parse().unwrap();
+        let mut k = Knocks::default();
+        assert!(!k.inbound_probe(ip, 1000), "nothing to restart");
+        k.failed(ip, 1000);
+        k.failed(ip, 1000);
+        assert!(!k.due(ip, true, 1001));
+        assert!(k.inbound_probe(ip, 1001));
+        assert!(k.due(ip, true, 1001), "asked again at once");
+        k.failed(ip, 1002);
+        assert!(!k.inbound_probe(ip, 1030), "within the minute: no");
+        assert!(k.inbound_probe(ip, 1062));
+    }
 
     // the SHAPE of real output (Linux /proc/net/route and /proc/net/arp, macOS `route -n get` and `arp -n`), with
     // invented values: locally administered MACs (02:00:5e:…), made-up private addresses, made-up interface ids.

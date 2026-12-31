@@ -20,6 +20,9 @@ const SEEN_SESSIONS_MAX: usize = 32;
 /// How long one watcher lives before it exits quietly (the hook timeout is 3600 s; the next Stop restarts it).
 const WATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(55 * 60);
 
+/// An empty answer faster than this is followed by this long a pause before the next ask.
+const WATCH_MIN_ROUND: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[allow(
     clippy::print_stdout,
     reason = "the hook protocol: one JSON object on stdout for the harness"
@@ -126,6 +129,7 @@ fn watch_for_messages(dir: &StateDir, session: &str) {
     }
     let start = std::time::Instant::now();
     let outcome = loop {
+        let asked = std::time::Instant::now();
         let req = json!({"cmd": "inbox", "wait": true, "peek": true, "session": (!session.is_empty()).then_some(session)});
         match local::call(dir, req) {
             Ok(v) if v["ok"].as_bool() == Some(true) => {
@@ -135,6 +139,11 @@ fn watch_for_messages(dir: &StateDir, session: &str) {
                 }
                 if start.elapsed() > WATCH_BUDGET {
                     break None;
+                }
+                // an empty answer that came at once (a daemon that does not park, as with no account before 0.4.1)
+                // must not turn this loop into a spin: wait a moment before asking again
+                if asked.elapsed() < WATCH_MIN_ROUND {
+                    std::thread::sleep(WATCH_MIN_ROUND);
                 }
             }
             // `displaced` (a newer session holds the inbox), daemon gone, or offline: exit quietly; the next hook

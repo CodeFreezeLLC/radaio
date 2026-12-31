@@ -45,6 +45,9 @@ const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const META_SUB_ID: &str = "io.modelcontextprotocol/subscriptionId";
 const EVENT_NAME: &str = "message.received";
 const DEFAULT_HEARTBEAT_MS: u64 = 30_000;
+/// An event wait answered empty faster than this is followed by this long a pause, so a daemon that answers at once
+/// (no account, before 0.4.1) cannot turn a follow loop into a spin.
+const MIN_ROUND: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_MS: u64 = 15_000;
 const WAIT_REMINDER: &str =
     "These are still unread: call `inbox` once you have handled them, or the next \
@@ -407,6 +410,8 @@ impl Server {
                     .unwrap_or(1_000)
                     .max(1_000);
             let claim = format!("stream:{key}");
+            let waited = !first;
+            let asked = Instant::now();
             let page = local::call(
                 &self.dir,
                 json!({"cmd": "events", "since": cursor, "wait": !first, "max": PAGE, "timeout_ms": budget_ms, "claim": claim, "from": filter}),
@@ -461,6 +466,12 @@ impl Server {
                 last_beat = Instant::now();
             }
             cursor = page["cursor"].clone();
+            if waited
+                && page["events"].as_array().is_some_and(Vec::is_empty)
+                && asked.elapsed() < MIN_ROUND
+            {
+                std::thread::sleep(MIN_ROUND);
+            }
             if last_beat.elapsed() >= heartbeat {
                 self.notify(
                     "notifications/events/heartbeat",
@@ -493,6 +504,9 @@ impl Server {
                     (false, true) => Some("resource"),
                     (false, false) => None,
                 };
+                let asked = Instant::now();
+                // 30 s is more than the control socket allows; the daemon caps every park at INBOX_WAIT, which a
+                // compile-time assertion keeps under the server's reply timeout (link/mod.rs)
                 let page = local::call(
                     &s.dir,
                     json!({"cmd": "events", "since": cursor, "wait": primed, "max": PAGE, "timeout_ms": 30_000, "claim": claim}),
@@ -545,6 +559,11 @@ impl Server {
                                     "meta": {"from": from, "id": id},
                                 }));
                             }
+                        }
+                        // a wait answered at once and empty (a daemon that does not park, as with no account before
+                        // 0.4.1) must not turn this loop into a spin
+                        if primed && asked.elapsed() < MIN_ROUND {
+                            std::thread::sleep(MIN_ROUND);
                         }
                         cursor = p["cursor"].clone();
                         primed = true;

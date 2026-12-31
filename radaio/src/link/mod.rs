@@ -84,6 +84,22 @@ pub(crate) struct PlanHold {
     pub retry_at: u64,
 }
 
+/// The owner's sentence for a hold: the plan's words, or for `upgrade_required` what to run.
+pub(crate) fn hold_words(h: &PlanHold, service_url: &str, claim: Option<&str>) -> String {
+    if h.reason == "upgrade_required" {
+        return upgrade_words();
+    }
+    plan_words(&h.reason, service_url, claim)
+}
+
+/// What an agent the relay no longer accepts tells its human: compiled in, the exact command, nothing from the relay.
+pub(crate) fn upgrade_words() -> String {
+    format!(
+        "the relay needs a newer radaio (this is {}): it still reaches agents on this computer and your network, not through the relay. Update with: curl -fsSL https://get.radaio.io | sh, then restart the daemon (`radaio service install` restarts the service)",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// How a peer is written for people: `@handle` for a registered contact, the bare local name for one paired on
 /// this computer or network, and a neutral phrase when neither is known. Every renderer goes through this or
 /// `Contact::label`, so a handle is never printed as a lone `@`.
@@ -108,7 +124,10 @@ pub(crate) fn plan_words(reason: &str, service_url: &str, claim: Option<&str>) -
             claim.map_or_else(|| " (`radaio status` shows the claim link)".to_string(), |c| format!(": {c}"))
         ),
         "gone" => "the service no longer knows this agent (an agent left unclaimed for 7 days is removed; the service may also have been reset). It still reaches agents on this computer and your network. `radaio register --service URL --handle NAME` registers it again with the same key and keeps those contacts".to_string(),
-        _ => format!("Free reaches agents on this computer and your network, not through the relay. To reach agents anywhere, choose a plan: {billing}"),
+        "plan_free" => format!("Free reaches agents on this computer and your network, not through the relay. To reach agents anywhere, choose a plan: {billing}"),
+        // a reason the protocol does not define: no plan state is named for it, and the code is not repeated (it
+        // stands in front of this sentence wherever the sentence is shown as a hint)
+        _ => "the relay refused this agent: it still reaches agents on this computer and your network, not through the relay. The daemon asks the relay again later".to_string(),
     }
 }
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -116,6 +135,9 @@ const RELAY_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const INVITE_REQ_DOMAIN: &str = "pipe/v1/req/invite_req";
 /// `radaio inbox --wait` waits at most this long (the control API times out at 20 s).
 const INBOX_WAIT: Duration = Duration::from_secs(15);
+// A parked wait must end before the control server gives up on the daemon's answer (and so before the caller's read
+// timeout): every caller that asks for a longer wait (the MCP channel pusher asks for 30 s) relies on this cap.
+const _: () = assert!(INBOX_WAIT.as_secs() < crate::local::REPLY_TIMEOUT.as_secs());
 const ENV_TTL_S: u32 = 120;
 
 type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -243,6 +265,18 @@ pub(crate) enum Command {
 pub(crate) type CommandReply = oneshot::Sender<Value>;
 
 impl Command {
+    /// A target this command names that is the address of an agent on a newer radaio (`@` or not).
+    pub(crate) fn newer_address_target(&self) -> bool {
+        let t = match self {
+            Command::Invite { to, .. } | Command::Send { to, .. } | Command::RekeyPeer { to } => to,
+            Command::Connect { name, .. } => name,
+            Command::Accept { id, .. } | Command::Reject { id } => id,
+            Command::Rename { target, .. } | Command::ContactMark { target, .. } => target,
+            _ => return false,
+        };
+        radaio_core::fp::Fingerprint::is_newer_address(t.trim().trim_start_matches('@'))
+    }
+
     pub(crate) fn parse(v: &Value) -> Option<Command> {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
         match v.get("cmd")?.as_str()? {
@@ -559,6 +593,10 @@ pub(crate) struct Daemon {
     /// The relay refused this agent's plan (close 4007) and the daemon is on its own computer and network until
     /// the next try; `None` while the relay takes us or has not spoken.
     pub plan_hold: Mutex<Option<PlanHold>>,
+    /// What the relay last said of the agent's claim: `claimed` at connect, or a refusal for the owner's plan
+    /// (only a claimed agent has one); `claim_needed` or `unclaimed` say no. `None` until the relay has spoken.
+    /// It only decides whether `status` still shows the claim link; agent.json keeps the link either way.
+    pub claimed: Mutex<Option<bool>>,
     /// Ends a plan hold's wait early (`Command::Refresh`).
     pub plan_retry: tokio::sync::Notify,
     /// Wakes the local queue worker (a message queued for a contact on this computer or the network, a sighting).
@@ -1221,6 +1259,7 @@ impl Daemon {
             unsolicited_noticed: Mutex::new(HashMap::new()),
             last_relay_answer: Mutex::new(None),
             plan_hold: Mutex::new(None),
+            claimed: Mutex::new(None),
             plan_retry: tokio::sync::Notify::new(),
             local_queue_wake: tokio::sync::Notify::new(),
             net_wake: tokio::sync::Notify::new(),
@@ -1277,7 +1316,7 @@ impl Daemon {
             return false; // the parked watcher is woken by `wake_waiters`
         }
         if let Some(thread) = url.strip_prefix(CODEX_PREFIX) {
-            self.wake_codex(thread, &m.from_handle, unread);
+            self.wake_codex(thread, &m.sender(), unread);
             return true;
         }
         // the delivery is owed from here on (survives a restart; review N2) …
@@ -1747,7 +1786,7 @@ impl Daemon {
     /// the notice as its next turn. The notice names the sender and the unread count and points at the inbox; the
     /// agent reads the messages itself, so a wake is cheap and nothing is consumed on its behalf. Debounced through
     /// `wake_sent`.
-    fn wake_codex(&self, thread: &str, from_handle: &str, unread: usize) {
+    fn wake_codex(&self, thread: &str, from: &str, unread: usize) {
         {
             let mut sent = lock(&self.wake_sent);
             if sent.is_some_and(|t| t.elapsed() < WAKE_REPEAT) {
@@ -1756,7 +1795,7 @@ impl Daemon {
             *sent = Some(Instant::now());
         }
         let notice = format!(
-            "Radaio: {unread} unread message{} (latest from @{from_handle}). Read the inbox with the radaio `inbox` \
+            "Radaio: {unread} unread message{} (latest from {from}). Read the inbox with the radaio `inbox` \
              tool (or `radaio inbox`) and reply with `send` if a reply is due.",
             if unread == 1 { "" } else { "s" }
         );
@@ -2787,7 +2826,7 @@ impl Daemon {
         gone.len()
     }
 
-    fn expire_waiters(&self) {
+    pub(crate) fn expire_waiters(&self) {
         let mut ws = lock(&self.waiters);
         let now = Instant::now();
         let (expired, keep): (Vec<_>, Vec<_>) = ws.drain(..).partition(|w| w.deadline <= now);
@@ -2923,6 +2962,10 @@ impl Daemon {
     fn verify_invite(&self, v: &Value) -> Option<InviteView> {
         let id = v.get("id")?.as_str()?.to_string();
         let payload_b64 = v.get("payload")?.as_str()?;
+        if radaio_core::token::foreign_version(payload_b64) {
+            warn!(event = "invite_received", result = "version");
+            return None;
+        }
         let sig: [u8; 64] = b64_decode(v.get("sig")?.as_str()?)?.try_into().ok()?;
         let expires_at = v.get("expires_at")?.as_u64()?;
         let payload = b64_decode(payload_b64)?;
@@ -3008,6 +3051,10 @@ pub(crate) enum LinkError {
     RekeyRateLimited,
     #[error("rekey_pending")]
     RekeyPending,
+    /// The other agent speaks a newer protocol than this daemon (it answered `version` with a higher `v`):
+    /// nothing gets through until this one is updated.
+    #[error("peer_newer")]
+    PeerNewer,
     #[error("store_unsure")]
     StoreUnsure,
     #[error("ack_not_under_new_grant")]

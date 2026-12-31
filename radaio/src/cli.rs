@@ -879,8 +879,8 @@ fn run_cli() -> Result<()> {
             };
             let resp = local::call(&dir, json!({"cmd": "lan", "action": action}))?;
             print_result(&resp, json_out, |r| {
-                if let Some(state) = crate::untrusted::relay_code(r, "lan") {
-                    return crate::localnet::lan_set_line(&state, cfg!(target_os = "macos"));
+                if let Some(line) = lan_set_reply(r, cfg!(target_os = "macos")) {
+                    return line;
                 }
                 if let Some(agents) = r["agents"].as_array() {
                     let names: Vec<String> = agents
@@ -1082,13 +1082,13 @@ fn run_cli() -> Result<()> {
                         let detail = if m["awaiting_receipt"].as_bool() == Some(true) {
                             format!(
                                 " (relay accepted it; waiting for a delivery receipt; retry at {} if none arrives)",
-                                fmt_unix_utc(m["next_at"].as_u64().unwrap_or(0))
+                                fmt_unix_local(m["next_at"].as_u64().unwrap_or(0))
                             )
                         } else if state == "queued" {
                             format!(
                                 " (recipient offline; next try {}, kept until {})",
-                                fmt_unix_utc(m["next_at"].as_u64().unwrap_or(0)),
-                                fmt_unix_utc(m["expires_at"].as_u64().unwrap_or(0))
+                                fmt_unix_local(m["next_at"].as_u64().unwrap_or(0)),
+                                fmt_unix_local(m["expires_at"].as_u64().unwrap_or(0))
                             )
                         } else {
                             crate::untrusted::relay_code(m, "reason")
@@ -1881,6 +1881,7 @@ fn status(dir: &StateDir, json_out: bool) {
         return;
     }
     say!("state dir: {}", dir.root().display());
+    let live = local::call(dir, json!({"cmd": "status"})).ok();
     if let Ok(key) = state::load_identity(dir) {
         say!("identity:  {}", key.fingerprint());
     } else {
@@ -1900,7 +1901,10 @@ fn status(dir: &StateDir, json_out: bool) {
                 "relay id:  {}",
                 a.relay_id.as_deref().unwrap_or("(not pinned yet)")
             );
-            if let Some(url) = &a.claim_url {
+            // the link stays in agent.json; once the running daemon has heard from the relay that the agent is
+            // claimed, it is not offered any more
+            let claimed = live.as_ref().is_some_and(|l| l["claimed"] == json!(true));
+            if let Some(url) = a.claim_url.as_ref().filter(|_| !claimed) {
                 say!(
                     "claim:     {}",
                     claim_link(&a.service_url, url).unwrap_or(CLAIM_LINK_WITHHELD)
@@ -1921,7 +1925,7 @@ fn status(dir: &StateDir, json_out: bool) {
     } else {
         say!("cert:      none");
     }
-    if let Ok(live) = local::call(dir, json!({"cmd": "status"})) {
+    if let Some(live) = live {
         say!(
             "daemon:    running, {}, {} contacts, {} pending invites, {} unread",
             connection_word(&live),
@@ -2019,6 +2023,31 @@ fn read_secret_source(path: &Path, what: &str) -> Result<String> {
     }
 }
 
+/// What `radaio lan on|off` prints: the state, the macOS line, and any network left out because its router is not
+/// known yet (named, so it is not silently skipped).
+pub(crate) fn lan_set_reply(r: &Value, macos: bool) -> Option<String> {
+    let state = crate::untrusted::relay_code(r, "lan")?;
+    let mut line = crate::localnet::lan_set_line(&state, macos);
+    let waiting: Vec<String> = r["waiting"]
+        .as_array()
+        .map(|w| {
+            w.iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .map(|s| crate::untrusted::shown(crate::untrusted::Kind::Peer, s))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !waiting.is_empty() {
+        line = format!(
+            "{line}\nNot answered yet: {} (waiting for the router's address); run `radaio lan {state}` again in a few seconds",
+            waiting.join(", ")
+        );
+    }
+    Some(line)
+}
+
 /// `status`: "connected (relay answered 3 s ago)", or why not. Connected means the relay answered within the last
 /// 30 s; a socket that is open but silent says so (review 2026-12-22).
 pub(crate) fn connection_word(live: &Value) -> String {
@@ -2027,10 +2056,16 @@ pub(crate) fn connection_word(live: &Value) -> String {
         return format!(
             "on your network only ({})",
             match reason {
-                Some("plan_lapsed") => "your plan ended",
-                Some("claim_needed") => "not claimed",
-                Some("gone") => "not on the service any more",
-                _ => "Free plan",
+                Some("plan_free") => "Free plan".to_string(),
+                Some("plan_lapsed") => "your plan ended".to_string(),
+                Some("claim_needed") => "not claimed".to_string(),
+                Some("gone") => "not on the service any more".to_string(),
+                Some("upgrade_required") => "radaio update needed".to_string(),
+                // a reason the protocol does not define: no plan state is named for it; no reason at all: no code
+                _ => match crate::untrusted::relay_code(&live["plan_hold"], "reason") {
+                    Some(code) => format!("the relay refused this agent (code {code})"),
+                    None => "the relay refused this agent".to_string(),
+                },
             }
         );
     }
@@ -2105,7 +2140,7 @@ pub(crate) fn hook_backlog_lines(live: &Value) -> String {
         let since = live["hook_waiting_since"]
             .as_u64()
             .map_or(String::new(), |t| {
-                format!(" (receiver failing since {})", fmt_unix_utc(t))
+                format!(" (receiver failing since {})", fmt_unix_local(t))
             });
         let _ = write!(
             out,
@@ -2130,7 +2165,7 @@ pub(crate) fn last_delivery_line(v: &Value) -> String {
     }
     let when = d["at"]
         .as_u64()
-        .map_or_else(|| "?".to_string(), fmt_unix_utc);
+        .map_or_else(|| "?".to_string(), fmt_unix_local);
     let outcome = if d["ok"].as_bool() == Some(true) {
         "ok"
     } else {
@@ -2184,7 +2219,6 @@ pub(crate) fn push_summary(live: &Value) -> String {
 pub(crate) const PUSH_NONE: &str =
     "none; messages wait until `radaio inbox` is run. Tell the owner; to wake on arrival see `radaio hook --help`";
 
-/// `2026-12-22 04:31 UTC` from a unix time (no chrono: civil-from-days).
 /// The one line `radaio send` prints. A queued message is not delivered: say so, and say what happens next.
 pub(crate) fn send_line(r: &Value) -> String {
     let id = crate::untrusted::peer(r, "id").unwrap_or_else(|| "?".into());
@@ -2202,17 +2236,28 @@ pub(crate) fn send_line(r: &Value) -> String {
             "queued, not delivered: {} isn't reachable right now. Kept on this machine and sent when it is, until {}; \
              `radaio outbox` shows it, `radaio outbox --cancel {id}` drops it · id {id}",
             crate::untrusted::peer(r, "to").unwrap_or_else(|| "the contact".into()),
-            fmt_unix_utc(r["retry_until"].as_u64().unwrap_or(0))
+            fmt_unix_local(r["retry_until"].as_u64().unwrap_or(0))
         ),
         "queued" => format!(
             "queued, not delivered: the recipient is offline. Kept on this machine and retried until {}; \
              `radaio outbox` shows it, `radaio outbox --cancel {id}` drops it · id {id}",
-            fmt_unix_utc(r["retry_until"].as_u64().unwrap_or(0))
+            fmt_unix_local(r["retry_until"].as_u64().unwrap_or(0))
         ),
         s => format!("{s} · id {id}"),
     }
 }
 
+/// `2026-12-31 08:05 CST`: a unix time in this machine's time zone (the system's zone, `TZ` honoured); UTC when the
+/// zone cannot be read.
+pub(crate) fn fmt_unix_local(t: u64) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(i64::try_from(t).unwrap_or(0)) else {
+        return fmt_unix_utc(t);
+    };
+    let tz = jiff::tz::TimeZone::try_system().unwrap_or(jiff::tz::TimeZone::UTC);
+    ts.to_zoned(tz).strftime("%Y-%m-%d %H:%M %Z").to_string()
+}
+
+/// `2026-12-22 04:31 UTC` from a unix time (no time-zone data needed: civil-from-days).
 #[allow(clippy::many_single_char_names)]
 pub(crate) fn fmt_unix_utc(t: u64) -> String {
     let days = i64::try_from(t / 86_400).unwrap_or(0);
@@ -2361,6 +2406,60 @@ mod cli_tests {
 #[cfg(test)]
 mod tests {
     use super::agent_slug;
+
+    #[test]
+    fn lan_on_names_a_network_still_waiting_for_its_router() {
+        let r = serde_json::json!({"ok": true, "lan": "on", "networks": ["eno1 192.168.77.0/24"], "waiting": ["wlan0 10.9.0.0/24"]});
+        let line = super::lan_set_reply(&r, false).unwrap();
+        assert!(
+            line.starts_with("lan on for the networks this machine is on now"),
+            "{line}"
+        );
+        assert!(
+            line.contains("Not answered yet: wlan0 10.9.0.0/24 (waiting for the router's address)"),
+            "{line}"
+        );
+        let none = serde_json::json!({"ok": true, "lan": "on", "networks": ["eno1 192.168.77.0/24"], "waiting": []});
+        assert!(!super::lan_set_reply(&none, false)
+            .unwrap()
+            .contains("Not answered"));
+    }
+
+    #[test]
+    fn times_are_printed_in_the_machines_zone() {
+        let s = super::fmt_unix_local(1_800_000_000);
+        let (date, rest) = s.split_once(' ').unwrap();
+        assert_eq!(date.len(), 10, "{s}");
+        let (hm, zone) = rest.split_once(' ').unwrap();
+        assert_eq!(hm.len(), 5, "{s}");
+        assert!(!zone.is_empty() && !zone.contains(' '), "{s}");
+        assert_eq!(super::fmt_unix_utc(1_800_000_000), "2027-01-15 08:00 UTC");
+    }
+
+    #[test]
+    fn a_newer_address_as_a_target_is_named_as_such() {
+        let newer = radaio_core::encoding::b32_encode(&[2u8; 33]);
+        for cmd in [
+            serde_json::json!({"cmd": "send", "to": format!("@{newer}"), "text": "hi"}),
+            serde_json::json!({"cmd": "connect", "name": newer}),
+            serde_json::json!({"cmd": "contact_mark", "action": "block", "target": newer}),
+        ] {
+            let c = crate::link::Command::parse(&cmd).unwrap();
+            assert!(c.newer_address_target(), "{cmd}");
+        }
+        let ours = crate::link::Command::parse(
+            &serde_json::json!({"cmd": "send", "to": "@alice", "text": "hi"}),
+        )
+        .unwrap();
+        assert!(!ours.newer_address_target());
+        for code in ["newer_address", "peer_newer", "upgrade_required"] {
+            assert!(
+                crate::errors::explain(code, None)
+                    .contains("curl -fsSL https://get.radaio.io | sh"),
+                "{code}"
+            );
+        }
+    }
 
     #[test]
     fn an_agent_slug_is_a_safe_directory_unit_and_label_name() {

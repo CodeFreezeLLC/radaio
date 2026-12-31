@@ -35,8 +35,9 @@ pub(crate) fn local_command(d: &Daemon, cmd: &Command) -> Value {
                     "since": h.since,
                     "checked_at": h.checked_at,
                     "retry_in_s": h.retry_at.saturating_sub(now_unix()),
-                    "words": super::plan_words(&h.reason, &a.service_url, a.claim_url.as_deref()),
+                    "words": super::hold_words(h, &a.service_url, a.claim_url.as_deref()),
                 })),
+                "claimed": *lock(&d.claimed),
                 "contacts": lock(&d.contacts).contacts.len(),
                 "pending_invites": lock(&d.inbox).len(),
                 "unread": lock(&d.messages).messages.len(),
@@ -72,13 +73,22 @@ pub(crate) fn local_command(d: &Daemon, cmd: &Command) -> Value {
         Command::Contacts => {
             // two contacts under one handle: both are listed and flagged, since neither can be messaged by handle
             let dup = d.duplicate_handles();
+            // where each contact was last proven, read before the contacts are locked (one lock at a time): the
+            // label follows the route, not the place the pairing happened
+            let here: std::collections::HashSet<String> = crate::localnet::peers(d)
+                .into_iter()
+                .map(|e| e.fp)
+                .collect();
+            let last = lock(&d.net).last_addr.clone();
             let c = lock(&d.contacts);
             let list: Vec<Value> = c
                 .contacts
                 .iter()
                 .map(|x| {
+                    let (machine, via) = crate::lan::route_label(&x.fp, &here, &last)
+                        .unwrap_or_else(|| (x.machine.clone(), x.via.clone()));
                     json!({
-                        "handle": x.handle, "name": x.name, "label": x.label(), "machine": x.machine, "via": x.via,
+                        "handle": x.handle, "name": x.name, "label": x.label(), "machine": machine, "via": via,
                         "local": x.local_grant_from_peer.is_some(),
                         "fp": x.fp, "established_at": x.established_at,
                         "can_send": x.grant_from_peer.is_some(), "can_receive": x.grant_to_peer.is_some(),
@@ -228,9 +238,7 @@ pub(crate) fn set_hook(
             if let Some(thread) = target.as_deref().and_then(|u| u.strip_prefix(CODEX_PREFIX)) {
                 let latest = {
                     let m = lock(&d.messages);
-                    m.messages
-                        .back()
-                        .map(|r| (r.from_handle.clone(), m.messages.len()))
+                    m.messages.back().map(|r| (r.sender(), m.messages.len()))
                 };
                 if let Some((from, unread)) = latest {
                     d.wake_codex(thread, &from, unread);

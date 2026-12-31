@@ -73,7 +73,7 @@ impl Header {
     pub fn to_bytes(&self) -> [u8; HEADER_LEN] {
         let mut h = [0u8; HEADER_LEN];
         h[0..11].copy_from_slice(HEADER_MAGIC);
-        h[11] = 1;
+        h[11] = VERSION_BYTE;
         h[12] = KIND_MSG;
         h[13..45].copy_from_slice(self.from.as_bytes());
         h[45..77].copy_from_slice(self.to.as_bytes());
@@ -88,7 +88,11 @@ impl Header {
 
     /// Strict parse: magic, version, kind and zero reserved bytes are all required.
     pub fn parse(b: &[u8]) -> Option<Header> {
-        if b.len() != HEADER_LEN || &b[0..11] != HEADER_MAGIC || b[11] != 1 || b[12] != KIND_MSG {
+        if b.len() != HEADER_LEN
+            || &b[0..11] != HEADER_MAGIC
+            || u64::from(b[11]) != VERSION
+            || b[12] != KIND_MSG
+        {
             return None;
         }
         if b[145..160].iter().any(|x| *x != 0) {
@@ -105,6 +109,10 @@ impl Header {
         })
     }
 }
+
+/// The envelope protocol version this code reads and writes (the header's version byte and the frame's `v`).
+pub const VERSION: u64 = VERSION_BYTE as u64;
+const VERSION_BYTE: u8 = 1;
 
 /// The cleartext frame as the relay sees it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,7 +170,7 @@ impl Envelope {
     /// Cheap structural checks before any cryptography: version, kind, ttl, distinct parties.
     pub fn shape_ok(&self) -> bool {
         self.t == "env"
-            && self.v == 1
+            && self.v == VERSION
             && self.kind == "msg"
             && self.ttl_s >= 1
             && self.ttl_s <= MAX_TTL_S

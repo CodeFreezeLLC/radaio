@@ -62,9 +62,9 @@ mod link_tests {
 #[cfg(test)]
 mod harness {
     use super::relay::{
-        answer_pending, ended_from, hold_for_plan, offline_command, offline_plain, offline_reply,
-        plan_reason, probe_due, refresh_offline, Ended, PLAN_PROBE_MIN, PLAN_RETRY,
-        PLAN_RETRY_JITTER,
+        answer_pending, connect, ended_from, hold_for_plan, hold_reason, offline_command,
+        offline_plain, offline_reply, plan_reason, probe_due, refresh_offline, run_forever, Ended,
+        CLOSE_UPGRADE_REQUIRED, PLAN_PROBE_MIN, PLAN_RETRY, PLAN_RETRY_JITTER,
     };
     use super::*;
     use crate::state::CertRecord;
@@ -85,7 +85,7 @@ mod harness {
         local.ca_public_key = String::new();
         state::save_agent(&w.d.dir, &local).unwrap();
         assert!(!crate::localnet::adopt_registration(&w.d));
-        assert!(lock(&w.d.agent).service_url.is_empty());
+        assert_eq!(lock(&w.d.agent).service_url, "");
         // `register` writes a service, a handle and the service's CA key
         let new_ca = IdentityKey::from_seed([0xAC; 32]);
         let mut registered = local.clone();
@@ -100,6 +100,352 @@ mod harness {
         // the hold words for an agent the service forgot
         assert!(super::super::plan_words("gone", "http://127.0.0.1:1", None)
             .contains("registers it again with the same key"));
+    }
+
+    /// A relay that closes with 4010 (this daemon is too old for it): the daemon holds like a plan hold, retries
+    /// hourly, answers a relay-bound `send` with the exact command instead of "the recipient is offline", and tells
+    /// its human once (inbox, webhook, MCP), not on every retry. The fake relay is a real websocket on loopback.
+    #[tokio::test]
+    async fn a_relay_that_closes_with_4010_holds_with_the_command_and_tells_the_human_once() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let _ = ws
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(4010),
+                    reason: "upgrade_required 0.5.0".into(),
+                }))
+                .await;
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let w = world();
+        let cert = lock(&w.d.cert).clone().map(|c| c.cert).unwrap_or_default();
+        let Err(LinkError::Closed { code, reason }) =
+            connect(&format!("ws://{addr}/v1/ws"), &w.d.key, &cert, None).await
+        else {
+            panic!("the relay's 4010 close is not reported as a close");
+        };
+        assert_eq!(code, CLOSE_UPGRADE_REQUIRED);
+        let held = hold_reason(code, &reason);
+        assert_eq!(
+            held, "upgrade_required",
+            "nothing from the reason text is kept"
+        );
+        let (_tx, mut rx) = mpsc::channel::<(Command, CommandReply)>(1);
+        w.d.plan_retry.notify_one();
+        hold_for_plan(&w.d, &mut rx, &held).await;
+        let hold = lock(&w.d.plan_hold).clone().unwrap();
+        assert_eq!(hold.reason, "upgrade_required");
+        assert!(
+            hold.retry_at >= hold.checked_at + PLAN_RETRY.as_secs(),
+            "hourly, not every minute"
+        );
+        let send = offline_command(
+            &w.d,
+            Command::Send {
+                to: "peer".into(),
+                text: "hi".into(),
+                thread: None,
+            },
+        );
+        assert_eq!(send["error"], "upgrade_required");
+        let hint = send["hint"].as_str().unwrap();
+        assert!(hint.contains("needs a newer radaio"), "{hint}");
+        assert!(!hint.contains("0.5.0"), "no version from the relay: {hint}");
+        assert!(
+            hint.contains("curl -fsSL https://get.radaio.io | sh"),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains("offline") && !hint.contains("plan"),
+            "{hint}"
+        );
+        // the next hourly refusal: no second notice
+        w.d.plan_retry.notify_one();
+        hold_for_plan(&w.d, &mut rx, &held).await;
+        let told = notices(&w, "relay.upgrade_required");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("curl -fsSL https://get.radaio.io | sh"));
+        // a plan hold that becomes an upgrade hold tells again: once per change of reason
+        w.d.plan_retry.notify_one();
+        hold_for_plan(&w.d, &mut rx, "plan_free").await;
+        w.d.plan_retry.notify_one();
+        hold_for_plan(&w.d, &mut rx, &held).await;
+        assert_eq!(notices(&w, "relay.upgrade_required").len(), 2);
+        assert_eq!(
+            crate::cli::connection_word(&json!({"plan_hold": {"reason": "upgrade_required"}})),
+            "on your network only (radaio update needed)"
+        );
+        // mid-session the same; text from the relay never reaches the sentence
+        assert!(matches!(
+            ended_from(Some(CloseFrame { code: CloseCode::from(4010), reason: "upgrade_required 99.999.999".into() })),
+            Ended::Plan(r) if r == "upgrade_required"
+        ));
+        assert_eq!(
+            hold_reason(4010, "<b>run this instead</b>"),
+            "upgrade_required"
+        );
+        assert_eq!(plan_reason("upgrade_required"), "upgrade_required");
+        // a reason the protocol does not define names no plan state: a neutral sentence with the code, filtered
+        assert_eq!(plan_reason("plan_free_v2"), "plan_free_v2");
+        assert_eq!(plan_reason("<script>"), "relay_error");
+        let word = crate::cli::connection_word(&json!({"plan_hold": {"reason": "plan_free_v2"}}));
+        assert_eq!(
+            word,
+            "on your network only (the relay refused this agent (code plan_free_v2))"
+        );
+        let words = super::super::plan_words("plan_free_v2", "http://127.0.0.1:1", None);
+        assert!(
+            words.starts_with("the relay refused this agent:"),
+            "{words}"
+        );
+        assert!(
+            !words.contains("plan_free_v2"),
+            "the code is not repeated: {words}"
+        );
+        assert_eq!(
+            crate::cli::connection_word(&json!({"plan_hold": {}})),
+            "on your network only (the relay refused this agent)"
+        );
+        assert!(!words.contains("billing"), "{words}");
+        assert!(crate::errors::explain("upgrade_required", None)
+            .contains("curl -fsSL https://get.radaio.io | sh"));
+    }
+
+    /// One 4010 does not lock the agent out: through the real reconnect loop, the hold answers relay-bound commands
+    /// with the update sentence while everything else keeps working, it ends by itself the moment the relay
+    /// accepts again, and a message that was waiting goes out then.
+    #[tokio::test]
+    async fn an_upgrade_hold_ends_by_itself_when_the_relay_accepts_again() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let w = world();
+        // a message that was waiting for the relay before the hold
+        lock(&w.d.queue)
+            .push(qitem(&w, [5; 16], "waiting"))
+            .unwrap();
+        let waiting_id = b64_encode(&[5; 16]);
+        let World { _tmp, d, me, .. } = w;
+        let my_fp = me.fingerprint().to_string();
+        let (seen_tx, mut seen_rx) = mpsc::channel::<String>(64);
+        let fake_relay = tokio::spawn(async move {
+            // first connection: too old
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let _ = ws
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(4010),
+                    reason: "upgrade_required 0.5.0".into(),
+                }))
+                .await;
+            while let Some(Ok(_)) = ws.next().await {}
+            // second connection (after the refresh): accepted
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let challenge = json!({"type": "challenge", "relay_id": "test-relay", "nonce": b64_encode(&[7u8; 32])});
+            ws.send(Message::Text(challenge.to_string().into()))
+                .await
+                .unwrap();
+            let _auth = ws.next().await;
+            let ready = json!({"type": "ready", "fp": my_fp, "cert_exp": now_unix() + 30 * 86_400, "status": "claimed", "proto": ["pipe/v1"]});
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            while let Some(Ok(m)) = ws.next().await {
+                if let Message::Text(t) = m {
+                    let _ = seen_tx.send(t.to_string()).await;
+                }
+            }
+        });
+        // on disk too: `refresh` reads agent.json again
+        let mut agent = lock(&d.agent).clone();
+        agent.service_url = format!("http://{addr}");
+        state::save_agent(&d.dir, &agent).unwrap();
+        *lock(&d.agent) = agent;
+        lock(&d.update).checked_at = now_unix(); // no update check from a test
+        let d = std::sync::Arc::new(d);
+        let (tx, rx) = mpsc::channel::<(Command, CommandReply)>(8);
+        let daemon = tokio::spawn(run_forever(d.clone(), rx));
+        let ask = |cmd: Command| {
+            let tx = tx.clone();
+            async move {
+                let (rtx, rrx) = oneshot::channel();
+                tx.send((cmd, rtx)).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(10), rrx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        for _ in 0..100 {
+            if lock(&d.plan_hold).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            lock(&d.plan_hold)
+                .as_ref()
+                .map(|h| h.reason.clone())
+                .as_deref(),
+            Some("upgrade_required")
+        );
+        // during the hold: local work is answered normally, a relay send gets the update sentence
+        assert_eq!(ask(Command::Contacts).await["ok"], true);
+        assert_eq!(ask(Command::Outbox).await["ok"], true);
+        let send = ask(Command::Send {
+            to: "@peer".into(),
+            text: "hi".into(),
+            thread: None,
+        })
+        .await;
+        assert_eq!(send["error"], "upgrade_required", "{send}");
+        // the owner updated (or the relay changed its mind): a refresh asks again, the relay accepts, the hold is gone
+        assert_eq!(ask(Command::Refresh).await["asking"], true);
+        for _ in 0..200 {
+            if lock(&d.plan_hold).is_none() && *lock(&d.connected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            lock(&d.plan_hold).is_none(),
+            "the hold ended when the relay accepted"
+        );
+        assert!(*lock(&d.connected));
+        // and what waited goes out
+        let went_out = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(t) = seen_rx.recv().await {
+                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                if v["type"] == "env" && v["id"] == waiting_id.as_str() {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            went_out,
+            "the waiting message went out once the relay accepted"
+        );
+        daemon.abort();
+        fake_relay.abort();
+    }
+
+    /// A send parked under a hold (the probe was due) runs on the connection the relay then accepts: its envelope
+    /// reaches the relay, after the message that was already waiting for the same contact. It is handed to the
+    /// steady loop directly, never through the command channel (which may be full).
+    #[tokio::test]
+    async fn a_send_parked_under_a_hold_goes_out_on_the_accepted_connection_after_what_waited() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let w = world();
+        lock(&w.d.queue).push(qitem(&w, [6; 16], "older")).unwrap();
+        let waiting_id = b64_encode(&[6; 16]);
+        let World { _tmp, d, me, .. } = w;
+        let my_fp = me.fingerprint().to_string();
+        let (env_tx, mut env_rx) = mpsc::channel::<String>(16);
+        let fake_relay = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let _ = ws
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(4010),
+                    reason: "upgrade_required".into(),
+                }))
+                .await;
+            while let Some(Ok(_)) = ws.next().await {}
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let challenge = json!({"type": "challenge", "relay_id": "test-relay", "nonce": b64_encode(&[7u8; 32])});
+            ws.send(Message::Text(challenge.to_string().into()))
+                .await
+                .unwrap();
+            let _auth = ws.next().await;
+            let ready = json!({"type": "ready", "fp": my_fp, "cert_exp": now_unix() + 30 * 86_400, "status": "claimed", "proto": ["pipe/v1"]});
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            // every envelope is forwarded, and its id reported in arrival order
+            while let Some(Ok(m)) = ws.next().await {
+                if let Message::Text(t) = m {
+                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                    if v["type"] == "env" {
+                        let id = v["id"].as_str().unwrap_or("").to_string();
+                        let _ = env_tx.send(id.clone()).await;
+                        let fwd = json!({"type": "forwarded", "id": id});
+                        let _ = ws.send(Message::Text(fwd.to_string().into())).await;
+                    }
+                }
+            }
+        });
+        let mut agent = lock(&d.agent).clone();
+        agent.service_url = format!("http://{addr}");
+        state::save_agent(&d.dir, &agent).unwrap();
+        *lock(&d.agent) = agent;
+        lock(&d.update).checked_at = now_unix();
+        let d = std::sync::Arc::new(d);
+        let (tx, rx) = mpsc::channel::<(Command, CommandReply)>(8);
+        *lock(&d.cmd_tx) = Some(tx.clone());
+        let daemon = tokio::spawn(run_forever(d.clone(), rx));
+        for _ in 0..100 {
+            if lock(&d.plan_hold).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(lock(&d.plan_hold).is_some(), "held");
+        // the relay was last asked long enough ago: this send parks and asks again
+        if let Some(h) = lock(&d.plan_hold).as_mut() {
+            h.checked_at = now_unix() - PLAN_PROBE_MIN.as_secs() - 1;
+        }
+        let (rtx, rrx) = oneshot::channel();
+        tx.send((
+            Command::Send {
+                to: "@peer".into(),
+                text: "parked".into(),
+                thread: None,
+            },
+            rtx,
+        ))
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), rrx)
+            .await
+            .expect("the parked send is answered")
+            .unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        // queued behind the message that already waited for the same contact
+        assert_eq!(reply["status"], "queued", "{reply}");
+        assert_eq!(reply["reason"], "behind_queued", "{reply}");
+        let parked_id = reply["id"].as_str().unwrap().to_string();
+        // the relay sees both (among others: the presence nudge of a fresh connection), the older one first
+        let mut order = Vec::new();
+        while order.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(10), env_rx.recv()).await {
+                Ok(Some(id)) if id == waiting_id || id == parked_id => order.push(id),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(
+            order,
+            [waiting_id, parked_id],
+            "both reached the relay, what waited first"
+        );
+        daemon.abort();
+        fake_relay.abort();
     }
 
     /// Close 4007 is a plan hold with the relay's reason, kept to the three words the protocol defines; while it
@@ -118,7 +464,7 @@ mod harness {
         assert!(matches!(ended_from(frame(4005, "locked")), Ended::Locked));
         assert_eq!(plan_reason("plan_lapsed"), "plan_lapsed");
         assert_eq!(plan_reason("claim_needed"), "claim_needed");
-        assert_eq!(plan_reason("<script>"), "plan");
+        assert_eq!(plan_reason("<script>"), "relay_error");
 
         let w = world();
         // no hold: the plain offline answer
@@ -129,6 +475,12 @@ mod harness {
         hold_for_plan(&w.d, &mut rx, "plan_lapsed").await;
         let h = lock(&w.d.plan_hold).clone().unwrap();
         assert_eq!(h.reason, "plan_lapsed");
+        // a refusal for the owner's plan: the agent has an owner, so `status` stops offering the claim link
+        assert_eq!(*lock(&w.d.claimed), Some(true));
+        assert_eq!(
+            crate::link::control::local_command(&w.d, &Command::Status)["claimed"],
+            true
+        );
         // the hour plus up to ten minutes of jitter
         assert!(h.retry_at >= h.checked_at + PLAN_RETRY.as_secs());
         assert!(h.retry_at <= h.checked_at + PLAN_RETRY.as_secs() + PLAN_RETRY_JITTER.as_secs());
@@ -1749,7 +2101,7 @@ mod harness {
                 }
             }
         };
-        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, "c", false, &approved) => panic!("steady ended"), () = relay => {} }
+        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, None, "c", false, &approved) => panic!("steady ended"), () = relay => {} }
     }
 
     #[test]
@@ -2084,7 +2436,7 @@ mod harness {
                 (Some(true), Some("blocked"), Some("ok"))
             );
         };
-        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, "c", false, &[]) => panic!("steady ended"), () = relay => {} }
+        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, None, "c", false, &[]) => panic!("steady ended"), () = relay => {} }
     }
 
     #[tokio::test]
@@ -2495,6 +2847,66 @@ mod harness {
         assert!(a.try_recv().is_err());
     }
 
+    /// The same while the relay is away (and so with no account): a watcher parked through the offline command loop
+    /// is told `displaced` the moment another session takes the inbox, not when its budget runs out.
+    #[tokio::test]
+    async fn a_watcher_parked_while_the_relay_is_away_is_displaced_when_the_inbox_moves() {
+        let w = world();
+        assert_eq!(
+            set_hook(&w.d, Some("claude:old".into()), vec![], None, None)["ok"],
+            json!(true)
+        );
+        let (tx, mut rx) = mpsc::channel::<(Command, CommandReply)>(8);
+        let watcher = {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let (ack, r) = oneshot::channel();
+                let t = Instant::now();
+                tx.send((
+                    Command::Inbox {
+                        wait: true,
+                        peek: true,
+                        session: Some("old".into()),
+                        timeout_ms: Some(10_000),
+                    },
+                    ack,
+                ))
+                .await
+                .unwrap();
+                (r.await.unwrap(), t.elapsed())
+            })
+        };
+        let mover = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let (ack, r) = oneshot::channel();
+            tx.send((
+                Command::Hook {
+                    url: Some("claude:new".into()),
+                    headers: vec![],
+                    secret: None,
+                    only_if: None,
+                },
+                ack,
+            ))
+            .await
+            .unwrap();
+            r.await.unwrap()
+        });
+        serve_while(
+            &w.d,
+            &mut rx,
+            tokio::time::sleep(Duration::from_millis(1500)),
+        )
+        .await;
+        assert_eq!(mover.await.unwrap()["ok"], true);
+        let (v, took) = watcher.await.unwrap();
+        assert_eq!(v["error"], "displaced", "{v}");
+        assert!(
+            took < Duration::from_millis(1200),
+            "told at the move, not at its budget: {took:?}"
+        );
+    }
+
     #[test]
     fn a_caller_that_hung_up_never_takes_a_message_or_an_event() {
         let w = world();
@@ -2660,6 +3072,78 @@ mod harness {
         )
         .unwrap();
         radaio_core::encoding::json_string(&env)
+    }
+
+    /// A machine on a newer radaio answers our probe with `version` and a higher `v`: the probe says `peer_newer`
+    /// (the update command), not a passing failure.
+    #[tokio::test]
+    async fn a_probe_of_a_newer_machine_says_so() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let w = world();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = sock.into_split();
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(rd).read_line(&mut line).await;
+            let _ = wr
+                .write_all(b"{\"type\":\"error\",\"reason\":\"version\",\"v\":2}\n")
+                .await;
+        });
+        let got = crate::localnet::probe(&w.d, &crate::localnet::Route::Tcp(addr)).await;
+        assert!(matches!(got, Err(LinkError::PeerNewer)), "{:?}", got.err());
+    }
+
+    /// An envelope, or a grant on it, of another protocol version is answered with a `version` nack (the sender
+    /// learns this side cannot read it) instead of being dropped as malformed; a sender told `version` marks the
+    /// message undeliverable as `peer_newer` in its outbox.
+    #[tokio::test]
+    async fn another_version_is_answered_with_a_nack_and_the_sender_records_it() {
+        let w = world();
+        let mut v: Value = serde_json::from_str(&text_frame(&w, [9; 16], now_unix())).unwrap();
+        v["v"] = json!(2);
+        v["new_field"] = json!("a newer envelope has fields we do not know");
+        let mut wire: Vec<Value> = Vec::new();
+        let out = handle_env(&w.d, &mut wire, &v.to_string()).await.unwrap();
+        assert!(matches!(out, EnvOutcome::Nacked("version")));
+        assert_eq!(wire.len(), 1);
+        assert_eq!(wire[0]["type"], "nack");
+        assert_eq!(wire[0]["reason"], "version");
+        assert_eq!(wire[0]["to"], v["from"]);
+        // a grant of another version on an envelope of ours
+        let mut v: Value = serde_json::from_str(&text_frame(&w, [10; 16], now_unix())).unwrap();
+        let tok = v["token"].as_str().unwrap().to_string();
+        let (p, sig) = tok.split_once('.').unwrap();
+        let mut claims: Value = serde_json::from_slice(&b64_decode(p).unwrap()).unwrap();
+        claims["v"] = json!(2);
+        v["token"] = json!(format!(
+            "{}.{sig}",
+            b64_encode(&serde_json::to_vec(&claims).unwrap())
+        ));
+        let mut wire: Vec<Value> = Vec::new();
+        let out = handle_env(&w.d, &mut wire, &v.to_string()).await.unwrap();
+        assert!(matches!(out, EnvOutcome::Nacked("version")));
+        assert_eq!(wire[0]["reason"], "version");
+        // the sending side: our message, answered `version` by its recipient
+        let mut wire = Vec::new();
+        let (_p, _rx) = pending_send(&w, &mut wire, "hi").await;
+        let id = wire[0]["id"].as_str().unwrap().to_string();
+        let peer = w.peer.fingerprint().to_string();
+        let mut none = None;
+        handle_frame(
+            &w.d,
+            &mut Vec::new(),
+            &json!({"type": "nack", "id": id, "from": peer, "reason": "version"}).to_string(),
+            &mut none,
+            "c",
+        )
+        .await
+        .unwrap();
+        let ob = lock(&w.d.outbox);
+        let s = ob.sent.get(&id).unwrap();
+        assert!(matches!(s.state, SentState::Undeliverable));
+        assert_eq!(s.reason.as_deref(), Some("peer_newer"));
     }
 
     async fn frame(w: &World, v: Value, pending: &mut Option<Pending>) -> Vec<Value> {
@@ -3121,7 +3605,7 @@ mod harness {
             }
             assert!(retry_seen, "the retry went out while frames kept arriving");
         };
-        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, "c", true, &[]) => panic!("steady ended"), () = relay => {} }
+        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, None, "c", true, &[]) => panic!("steady ended"), () = relay => {} }
     }
 
     #[tokio::test]
@@ -3187,7 +3671,7 @@ mod harness {
             let v = timeout(Duration::from_secs(3), a).await.unwrap().unwrap();
             assert_eq!(v["ok"], true, "{v}");
         };
-        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, "c", true, &[]) => panic!("steady ended"), () = relay => {} }
+        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, None, "c", true, &[]) => panic!("steady ended"), () = relay => {} }
     }
 
     #[tokio::test]
@@ -3202,7 +3686,7 @@ mod harness {
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            ended = steady(&w.d, sink, stream, &mut rx, "c", true, &[]) => {
+            ended = steady(&w.d, sink, stream, &mut rx, None, "c", true, &[]) => {
                 assert!(matches!(ended, Ended::Other(ref s) if s == "relay_silent"), "{ended:?}");
                 let took = started.elapsed();
                 assert!(took + Duration::from_secs(1) >= PING_EVERY + PONG_WITHIN, "{took:?}");
@@ -3889,6 +4373,107 @@ mod harness {
             took < Duration::from_millis(1000),
             "answered during the hang: {took:?}"
         );
+    }
+
+    /// A wait parks at least a quarter second (a caller asking for 0 and calling again cannot spin) and at most
+    /// `INBOX_WAIT`, well inside the control socket's 25 s read timeout (a longer park would cut the caller off).
+    #[test]
+    fn a_park_lasts_between_a_quarter_second_and_inbox_wait() {
+        use super::super::relay::park_budget;
+        assert_eq!(park_budget(Some(0)), Duration::from_millis(250));
+        assert_eq!(park_budget(Some(1200)), Duration::from_millis(1200));
+        assert_eq!(park_budget(Some(30_000)), INBOX_WAIT);
+        assert_eq!(park_budget(None), INBOX_WAIT);
+        assert!(INBOX_WAIT < Duration::from_secs(25));
+    }
+
+    /// With the relay away (and so with no account, which serves commands the same way) a wait parks: before
+    /// 0.4.1 `inbox --wait`, the Claude watcher and the MCP events wait were answered at once, and their callers
+    /// asked again in a tight loop (a core of CPU on every idle machine without an account). Each wait now ends on
+    /// its budget or when a message arrives, and the arrival names a sender without a handle by its local name.
+    #[tokio::test]
+    async fn a_wait_parks_while_the_relay_is_away_and_a_message_ends_it() {
+        let w = world();
+        let (tx, mut rx) = mpsc::channel::<(Command, CommandReply)>(8);
+        let ask = |cmd: Command| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let (ack, r) = oneshot::channel();
+                let t = Instant::now();
+                tx.send((cmd, ack)).await.unwrap();
+                (r.await.unwrap(), t.elapsed())
+            })
+        };
+        let inbox = ask(Command::Inbox {
+            wait: true,
+            peek: true,
+            session: None,
+            timeout_ms: Some(1200),
+        });
+        let events = ask(Command::Events {
+            since: None,
+            wait: true,
+            max: 10,
+            timeout_ms: Some(1200),
+            claim: None,
+            from: None,
+        });
+        serve_while(
+            &w.d,
+            &mut rx,
+            tokio::time::sleep(Duration::from_millis(2500)),
+        )
+        .await;
+        for (name, h) in [("inbox", inbox), ("events", events)] {
+            let (v, took) = h.await.unwrap();
+            assert_eq!(v["ok"], true, "{name}: {v}");
+            assert!(
+                took >= Duration::from_millis(1100) && took < Duration::from_millis(2400),
+                "{name} parked for its budget, answered by the 1 s tick: {took:?}"
+            );
+        }
+        // a message from an agent paired without the service ends a parked wait at once, named by its local name
+        let inbox = ask(Command::Inbox {
+            wait: true,
+            peek: true,
+            session: None,
+            timeout_ms: Some(10_000),
+        });
+        let events = ask(Command::Events {
+            since: None,
+            wait: true,
+            max: 10,
+            timeout_ms: Some(10_000),
+            claim: None,
+            from: None,
+        });
+        let d = &w.d;
+        let arrive = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut m = received("m-local");
+            m.from_handle = String::new();
+            m.from_name = Some("friday".into());
+            lock(&d.messages).push(m.clone());
+            d.record_event(&m);
+            let _ = d.wake_waiters();
+            d.wake_event_waiters();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        serve_while(d, &mut rx, arrive).await;
+        let (v, took) = inbox.await.unwrap();
+        assert!(
+            took < Duration::from_millis(1000),
+            "woken by the arrival: {took:?}"
+        );
+        assert_eq!(v["messages"][0]["from_name"], "friday");
+        let (v, took) = events.await.unwrap();
+        assert!(
+            took < Duration::from_millis(1000),
+            "woken by the arrival: {took:?}"
+        );
+        let ev = &v["events"][0];
+        assert_eq!(ev["from_name"], "friday", "the event names the sender: {v}");
+        assert_eq!(crate::messages::Received::origin(ev), "friday");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4860,7 +5445,7 @@ mod harness {
             assert_eq!(on_disk.items[0].handle, "carol");
             assert!(on_disk.items[0].accepted_by.is_none());
         };
-        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, "c", false, &[]) => panic!("steady ended"), () = relay => {} }
+        tokio::select! { _ = steady(&w.d, sink, stream, &mut rx, None, "c", false, &[]) => panic!("steady ended"), () = relay => {} }
     }
 
     // ---- 0.2.1 review (claude-review-radaio-021.md): findings 1–8 ----

@@ -84,11 +84,14 @@ async fn handle_line(line: &str, token: &str, tx: &mpsc::Sender<(Command, Comman
     let Some(cmd) = Command::parse(&req) else {
         return json!({"ok": false, "error": "unknown_command"});
     };
+    if cmd.newer_address_target() {
+        return json!({"ok": false, "error": "newer_address"});
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     if tx.send((cmd, reply_tx)).await.is_err() {
         return json!({"ok": false, "error": "daemon_stopping"});
     }
-    match tokio::time::timeout(Duration::from_secs(20), reply_rx).await {
+    match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
         Ok(Ok(v)) => v,
         Ok(Err(_)) => json!({"ok": false, "error": "no_reply"}),
         Err(_) => json!({"ok": false, "error": "timeout"}),
@@ -145,6 +148,13 @@ fn process_alive(_pid: u32) -> bool {
     false
 }
 
+/// How long the control server waits for the daemon's answer to one command before answering `timeout` itself.
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a caller waits for the control server's answer: longer than [`REPLY_TIMEOUT`], so the server always
+/// answers first.
+pub(crate) const CALL_READ_TIMEOUT: Duration = Duration::from_secs(25);
+const _: () = assert!(REPLY_TIMEOUT.as_secs() < CALL_READ_TIMEOUT.as_secs());
+
 /// CLI side: send one command to the running daemon.
 pub(crate) fn call(dir: &StateDir, mut req: Value) -> anyhow::Result<Value> {
     let info: ControlInfo = match dir.read(CONTROL_FILE)? {
@@ -153,7 +163,7 @@ pub(crate) fn call(dir: &StateDir, mut req: Value) -> anyhow::Result<Value> {
     };
     let mut stream = TcpStream::connect(("127.0.0.1", info.port))
         .map_err(|_| anyhow::anyhow!("daemon not running (start it with `radaio run`)"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(25)))?;
+    stream.set_read_timeout(Some(CALL_READ_TIMEOUT))?;
     req["token"] = Value::String(info.token);
     let mut line = serde_json::to_string(&req)?;
     line.push('\n');

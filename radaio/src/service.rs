@@ -610,10 +610,24 @@ pub(crate) fn status(dir: &Path) -> Value {
         }
         _ => (false, false),
     };
+    // the unit file names the state directory it runs; a unit that runs another agent is not this one's service,
+    // whatever the manager says of it (the default unit name is shared by every plain RADAIO_STATE_DIR)
+    let ours = installed
+        && path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| state_dir_of_unit(&t))
+            .is_some_and(|other| {
+                matches!(
+                    (std::fs::canonicalize(&other), std::fs::canonicalize(dir)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+            });
     json!({
         "manager": match manager() { Manager::Systemd => "systemd", Manager::Launchd => "launchd", Manager::None => "none" },
         "unit": path.map(|p| p.display().to_string()),
         "installed": installed,
+        "ours": ours,
         "enabled": enabled,
         "active": active,
         "manager_reachable": reachable,
@@ -945,11 +959,11 @@ mod tests {
             "{t}"
         );
         assert!(
-            t.contains(r#"<key>RADAIO_STATE_DIR</key><string>/tmp/ra dio %h &quot;q&quot;\x &lt;&amp;&gt;</string>"#),
+            t.contains(r"<key>RADAIO_STATE_DIR</key><string>/tmp/ra dio %h &quot;q&quot;\x &lt;&amp;&gt;</string>"),
             "{t}"
         );
         assert!(
-            t.contains(r#"<key>StandardOutPath</key><string>/tmp/ra dio %h &quot;q&quot;\x &lt;&amp;&gt;/service.log</string>"#),
+            t.contains(r"<key>StandardOutPath</key><string>/tmp/ra dio %h &quot;q&quot;\x &lt;&amp;&gt;/service.log</string>"),
             "{t}"
         );
         assert!(

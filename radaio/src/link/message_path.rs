@@ -436,6 +436,23 @@ pub(crate) async fn handle_env(
     sink: &mut impl Wire,
     text: &str,
 ) -> Result<EnvOutcome, LinkError> {
+    // the version first: an envelope of another protocol version is answered (a sender that reaches this daemon
+    // directly learns this side cannot read it; through the relay, the relay refuses other versions itself), not
+    // dropped as a malformed one by the strict parse below
+    if let Ok(raw) = serde_json::from_str::<Value>(text) {
+        let v = raw.get("v").and_then(Value::as_u64);
+        if v.is_some_and(|v| v != envelope::VERSION) {
+            let id = raw.get("id").and_then(Value::as_str).unwrap_or(""); // not shown as text
+            let from = raw.get("from").and_then(Value::as_str).unwrap_or(""); // not shown as text
+            warn!(event = "env", result = "version", v = v.unwrap_or(0));
+            if !id.is_empty() && !from.is_empty() && id.len() <= 64 && from.len() <= 64 {
+                sink.send_json(json!({"type": "nack", "id": id, "to": from, "reason": "version", "v": envelope::VERSION}))
+                    .await?;
+                return Ok(EnvOutcome::Nacked("version"));
+            }
+            return Ok(EnvOutcome::Dropped("version"));
+        }
+    }
     let env: Envelope = if let Ok(e) = serde_json::from_str(text) {
         e
     } else {
@@ -473,9 +490,18 @@ pub(crate) async fn handle_env(
         return Ok(EnvOutcome::Dropped("provisional_contact"));
     }
     // The token must be MY grant to THEM (iss = me, sub = them). A grant I never issued is not consent.
-    let Ok(grant) = verify_contact(&env.token, Some(&me), Some(&env.from), now) else {
-        warn!(event = "env", result = "bad_grant", from = %contact.label());
-        return Ok(EnvOutcome::Dropped("bad_grant"));
+    let grant = match verify_contact(&env.token, Some(&me), Some(&env.from), now) {
+        Ok(g) => g,
+        // a grant of another protocol version: the sender is told this side cannot read it
+        Err(radaio_core::token::TokenError::Version) => {
+            warn!(event = "env", result = "grant_version", from = %contact.label());
+            sink.send_json(json!({"type": "nack", "id": b64_encode(&env.id.0), "to": env.from.to_string(), "reason": "version", "v": envelope::VERSION})).await?;
+            return Ok(EnvOutcome::Nacked("version"));
+        }
+        Err(_) => {
+            warn!(event = "env", result = "bad_grant", from = %contact.label());
+            return Ok(EnvOutcome::Dropped("bad_grant"));
+        }
     };
     // ...and not one a rekey retired: it still verifies, it is no longer consent.
     let token_jti = b64_encode(grant.claims.jti.as_bytes());

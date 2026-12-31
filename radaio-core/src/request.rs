@@ -170,6 +170,9 @@ struct Decoded {
 }
 
 fn decode(req: &SignedRequest) -> Result<Decoded, TokenError> {
+    if crate::token::foreign_version(&req.body) {
+        return Err(TokenError::Version);
+    }
     if req.body.len() > MAX_BODY * 4 / 3 + 4 {
         return Err(TokenError::TooLong);
     }
@@ -187,6 +190,10 @@ fn decode(req: &SignedRequest) -> Result<Decoded, TokenError> {
 fn parse_strict<T: DeserializeOwned>(body: &[u8]) -> Result<T, TokenError> {
     if std::str::from_utf8(body).is_err() {
         return Err(TokenError::Parse);
+    }
+    // the version before the strict shape (as in token.rs; a duplicated `v` is left to the strict parse)
+    if crate::token::payload_version(body).is_some_and(|v| v != PROTOCOL_VERSION) {
+        return Err(TokenError::Version);
     }
     serde_json::from_slice(body).map_err(|_| TokenError::Parse)
 }
@@ -298,6 +305,47 @@ pub fn verify_certreq(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_of_another_version_is_refused_as_version() {
+        let k = IdentityKey::from_seed([3u8; 32]);
+        let mut req = register(&k, "@alice", "Alice", [1u8; 16], [2u8; 8], 1000);
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&crate::encoding::b64_decode(&req.body).unwrap()).unwrap();
+        body["v"] = serde_json::json!(2);
+        body["extra"] = serde_json::json!("x".repeat(6000));
+        req.body = crate::encoding::b64_encode(&serde_json::to_vec(&body).unwrap());
+        assert!(matches!(
+            verify_register(&req, 1100),
+            Err(TokenError::Version)
+        ));
+    }
+
+    #[test]
+    fn a_duplicated_or_string_version_is_refused_as_parse() {
+        let k = IdentityKey::from_seed([3u8; 32]);
+        let req = register(&k, "@alice", "Alice", [1u8; 16], [2u8; 8], 1000);
+        let good = String::from_utf8(crate::encoding::b64_decode(&req.body).unwrap()).unwrap();
+        for v in [
+            r#""v":1,"v":1"#,
+            r#""v":1,"v":2"#,
+            r#""v":2,"v":1"#,
+            r#""v":"1""#,
+            r#""v":"2""#,
+        ] {
+            let bad = good.replacen("\"v\":1", v, 1);
+            assert_ne!(bad, good);
+            let signed = SignedRequest {
+                body: b64_encode(bad.as_bytes()),
+                sig: b64_encode(&k.sign(&domain("register"), bad.as_bytes())),
+            };
+            assert_eq!(
+                verify_register(&signed, 1100).unwrap_err(),
+                TokenError::Parse,
+                "{v}"
+            );
+        }
+    }
 
     #[test]
     fn register_roundtrip_and_tamper() {
