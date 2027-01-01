@@ -79,10 +79,18 @@ pub(crate) fn claude_hook(dir: &StateDir, watch: bool) {
     if !got.is_empty() {
         let _ = local::call(dir, json!({"cmd": "inbox", "ids": got}));
     }
-    // what no push path holds and this session has not been shown
+    // what this session has not been shown and no push path holds for it: unheld, or held by the channel of another
+    // Claude Code (that session's evidence, not this one's; and a Claude Code that died without its SessionEnd leaves
+    // such a hold behind): shown here too, twice at worst, never not at all
     let fresh: Vec<Value> = msgs
         .into_iter()
-        .filter(|m| m.get("pushed").is_none())
+        .filter(|m| match m["pushed"]["by"].as_str() {
+            None => true,
+            Some(by) => {
+                by.starts_with(crate::link::CHANNEL_HOLD_PREFIX)
+                    && !own_channel.iter().any(|o| o == by)
+            }
+        })
         .filter(|m| {
             !m["id"] // not shown as text
                 .as_str()
@@ -211,11 +219,13 @@ fn ids_of(msgs: &[Value]) -> Vec<String> {
 /// These messages are about to be shown to this session in full: remembered as shown to it (its next hook
 /// confirms them) and held for it, so no other push path repeats them meanwhile.
 fn hand_over(dir: &StateDir, session: &str, ids: &[String]) {
-    note_seen(dir, session, ids);
+    // held first, then recorded as shown: a hook that dies between the two leaves a message held (shown again once
+    // the hold ends), never one recorded as shown that the session did not get (which its next hook would confirm)
     let _ = local::call(
         dir,
         json!({"cmd": "pushed", "ids": ids, "by": format!("claude:{session}"), "hold_s": HOOK_HOLD_S}),
     );
+    note_seen(dir, session, ids);
 }
 
 /// The push path (`asyncRewake` hook): park on the daemon until a message arrives, then exit 2 with the summary on
@@ -313,31 +323,48 @@ fn process_alive(_pid: u32) -> bool {
 
 /// The ids a hook has shown this session in full.
 fn seen_ids(dir: &StateDir, session: &str) -> Vec<String> {
+    read_seen(dir)
+        .remove(session)
+        .map(|e| e.ids)
+        .unwrap_or_default()
+}
+
+/// Per session: the ids a hook showed it in full, and when it last did (so the oldest session is the one dropped).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct SeenEntry {
+    at: u64,
+    ids: Vec<String>,
+}
+
+/// The seen file; one written by 0.4.2 or earlier (ids only, no time) reads as empty, which at worst shows a message
+/// once more.
+fn read_seen(dir: &StateDir) -> BTreeMap<String, SeenEntry> {
     dir.read(SEEN_FILE)
         .ok()
         .flatten()
-        .and_then(|b| serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&b).ok())
-        .and_then(|mut m| m.remove(session))
+        .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
 /// Record which ids this session has been shown; true if any id is new.
 fn note_seen(dir: &StateDir, session: &str, ids: &[String]) -> bool {
-    let mut seen: BTreeMap<String, Vec<String>> = dir
-        .read(SEEN_FILE)
-        .ok()
-        .flatten()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut seen = read_seen(dir);
     let entry = seen.entry(session.to_string()).or_default();
-    let fresh = ids.iter().any(|id| !entry.contains(id));
+    entry.at = radaio_core::time::now_unix();
+    let fresh = ids.iter().any(|id| !entry.ids.contains(id));
     for id in ids {
-        if !entry.contains(id) {
-            entry.push(id.clone());
+        if !entry.ids.contains(id) {
+            entry.ids.push(id.clone());
         }
     }
+    // keep the sessions shown something most recently (before 0.4.3 the lexically first key went, which could be a
+    // live session, whose messages were then shown again)
     while seen.len() > SEEN_SESSIONS_MAX {
-        let Some(oldest) = seen.keys().next().cloned() else {
+        let Some(oldest) = seen
+            .iter()
+            .min_by_key(|(_, e)| e.at)
+            .map(|(k, _)| k.clone())
+        else {
             break;
         };
         seen.remove(&oldest);
@@ -371,4 +398,38 @@ fn claim(dir: &StateDir, target: &str) -> bool {
 /// Clear the hook target, but only if it is still `target`.
 fn release(dir: &StateDir, target: &str) {
     let _ = local::call(dir, json!({"cmd": "hook", "url": null, "if": target}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With more sessions than the file keeps, the one shown something longest ago goes, not the lexically first.
+    #[test]
+    fn the_seen_file_drops_the_session_shown_something_longest_ago() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::open(tmp.path().join("s")).unwrap();
+        // "aaa" is the lexically first key and the most recent: it stays
+        let mut seen = BTreeMap::new();
+        for i in 0..SEEN_SESSIONS_MAX {
+            seen.insert(
+                format!("s{i:03}"),
+                SeenEntry {
+                    at: 100 + i as u64,
+                    ids: vec![format!("m{i}")],
+                },
+            );
+        }
+        dir.write(SEEN_FILE, &serde_json::to_vec(&seen).unwrap())
+            .unwrap();
+        assert!(note_seen(&dir, "aaa", &["x".into()]));
+        let after = read_seen(&dir);
+        assert_eq!(after.len(), SEEN_SESSIONS_MAX);
+        assert!(after.contains_key("aaa"));
+        assert!(!after.contains_key("s000"), "the oldest went");
+        assert_eq!(seen_ids(&dir, "aaa"), vec!["x".to_string()]);
+        // a file from 0.4.2 (ids only) reads as empty
+        dir.write(SEEN_FILE, br#"{"s1":["m1"]}"#).unwrap();
+        assert!(seen_ids(&dir, "s1").is_empty());
+    }
 }

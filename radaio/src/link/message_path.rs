@@ -764,6 +764,40 @@ pub(crate) async fn send_read_receipts(
     Ok(())
 }
 
+/// `send_read_receipts` for receipts owed from earlier: on a failure, the messages whose receipts did not go out are
+/// handed back, so they stay owed for the next connection instead of being dropped with the one that failed.
+pub(crate) async fn send_owed_read_receipts(
+    d: &Daemon,
+    sink: &mut impl Wire,
+    owed: Vec<Received>,
+) -> Result<(), (LinkError, Vec<Received>)> {
+    let mut sent: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut by_sender: Vec<(String, Vec<String>)> = Vec::new();
+    for m in &owed {
+        match by_sender.iter_mut().find(|(fp, _)| *fp == m.from_fp) {
+            Some((_, ids)) => ids.push(m.id.clone()),
+            None => by_sender.push((m.from_fp.clone(), vec![m.id.clone()])),
+        }
+    }
+    for (fp_s, ids) in by_sender {
+        let contact = Fingerprint::parse(&fp_s)
+            .and_then(|fp| lock(&d.contacts).find(&fp).cloned().map(|c| (fp, c)));
+        let Some((fp, contact)) = contact else {
+            // no longer a contact: nobody to receipt to
+            sent.extend(ids);
+            continue;
+        };
+        for chunk in ids.chunks(messages::MAX_IDS_PER_RECEIPT) {
+            if let Err(e) = send_receipt(d, sink, &contact, &fp, "read", chunk.to_vec()).await {
+                let unsent = owed.into_iter().filter(|m| !sent.contains(&m.id)).collect();
+                return Err((e, unsent));
+            }
+            sent.extend(chunk.iter().cloned());
+        }
+    }
+    Ok(())
+}
+
 /// After `unknown_ekid` or an expired peer cert: a `lookup_result` with a fresh cert lets us reseal.
 pub(crate) async fn resend_after_lookup(
     d: &Daemon,

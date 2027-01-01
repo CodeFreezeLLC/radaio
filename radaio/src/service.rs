@@ -398,15 +398,16 @@ pub(crate) fn executable_path_ok(binary: &Path) -> Result<()> {
 /// The state directory a unit we wrote points at (systemd `Environment=`, launchd `EnvironmentVariables`), or None
 /// for a file that is not ours.
 pub(crate) fn state_dir_of_unit(text: &str) -> Option<PathBuf> {
-    if let Some(line) = text.lines().find(|l| l.starts_with("Environment=")) {
+    // every Environment= line, not only the first (a unit with another variable first still names its directory)
+    for line in text.lines().filter(|l| l.starts_with("Environment=")) {
         let v = line.trim_start_matches("Environment=").trim();
         let v = v
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
             .unwrap_or(v);
-        return v
-            .strip_prefix("RADAIO_STATE_DIR=")
-            .map(|d| PathBuf::from(d.replace("\\\"", "\"").replace("\\\\", "\\")));
+        if let Some(d) = v.strip_prefix("RADAIO_STATE_DIR=") {
+            return Some(PathBuf::from(d.replace("\\\"", "\"").replace("\\\\", "\\")));
+        }
     }
     let marker = "<key>RADAIO_STATE_DIR</key><string>";
     let start = text.find(marker)? + marker.len();
@@ -612,12 +613,14 @@ pub(crate) fn status(dir: &Path) -> Value {
     };
     // the unit file names the state directory it runs; a unit that runs another agent is not this one's service,
     // whatever the manager says of it (the default unit name is shared by every plain RADAIO_STATE_DIR)
+    // a unit that names no state directory (or cannot be read) counts as this agent's, as the install and uninstall
+    // guard (unit_belongs_to) already takes it: the two answers never disagree about the same unit
     let ours = installed
         && path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| state_dir_of_unit(&t))
-            .is_some_and(|other| {
+            .is_none_or(|other| {
                 matches!(
                     (std::fs::canonicalize(&other), std::fs::canonicalize(dir)),
                     (Ok(a), Ok(b)) if a == b
@@ -865,6 +868,23 @@ pub(crate) fn doctor(dir: &StateDir) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    /// The unit's state directory is found on any Environment= line, not only the first; a unit naming none says
+    /// nothing (and then counts as this agent's, as the install guard takes it).
+    #[test]
+    fn the_state_directory_is_read_from_any_environment_line() {
+        let text = "[Service]\nEnvironment=PATH=/usr/bin\nEnvironment=\"RADAIO_STATE_DIR=/home/u/other\"\nExecStart=/x run\n";
+        assert_eq!(
+            state_dir_of_unit(text),
+            Some(PathBuf::from("/home/u/other"))
+        );
+        assert_eq!(
+            state_dir_of_unit("[Service]\nEnvironment=PATH=/usr/bin\nExecStart=/x run\n"),
+            None
+        );
+        assert_eq!(state_dir_of_unit("[Service]\nExecStart=/x run\n"), None);
+    }
+
     use super::*;
 
     #[test]

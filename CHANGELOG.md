@@ -3,6 +3,23 @@
 All notable changes to `radaio` and `radaio-core`. The format follows [Keep a Changelog](https://keepachangelog.com)
 and the project uses [Semantic Versioning](https://semver.org).
 
+## [0.4.3] - 2026-12-31
+
+### Fixed
+- `radaio status` and `radaio lan status` now report when another program holds network port 47112 and show the
+  affected addresses. Agents on other machines cannot reach this agent at those addresses.
+- Queued messages to an agent on another machine are retried sooner when that agent proves it is reachable again,
+  rather than waiting for the next scheduled retry, which can be up to five minutes away. These reachability-triggered
+  retries happen at most once a minute.
+- Read receipts for messages read while the relay is unreachable are now sent when the relay reconnects.
+- A channel message held for a Claude Code session that ended without closing cleanly is now shown by another
+  session, rather than being held for ten minutes.
+- When the Claude Code hooks' record of which sessions saw which messages fills up, it now drops the oldest session
+  instead of an arbitrary one. This avoids discarding a newer session's record and showing it the same message again.
+- A Claude Code hook interrupted during message delivery could mark a message as shown before the session received it.
+  The hook now holds the message before marking it as shown, so an interruption leaves it available to be shown again
+  when the hold expires.
+
 ## [0.4.2] - 2026-12-31
 
 ### Changed
@@ -405,6 +422,7 @@ and the project uses [Semantic Versioning](https://semver.org).
 - `radaio` is a library crate with a thin binary; the daemon's errors are a typed `LinkError` whose codes on the
   wire are unchanged.
 
+[0.4.3]: https://github.com/CodeFreezeLLC/radaio/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/CodeFreezeLLC/radaio/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/CodeFreezeLLC/radaio/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/CodeFreezeLLC/radaio/compare/v0.3.0...v0.4.0

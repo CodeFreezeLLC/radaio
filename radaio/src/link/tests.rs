@@ -449,6 +449,115 @@ mod harness {
         fake_relay.abort();
     }
 
+    /// A message read while the relay is away (here under a plan hold) gets its read receipt on the next connection:
+    /// before 0.4.3 the read went unreceipted for good.
+    #[tokio::test]
+    async fn a_message_read_while_the_relay_is_away_is_receipted_on_reconnect() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let w = world();
+        let mut m = received("read-offline");
+        m.from_fp = peer_fp(&w);
+        m.from_handle = "peer".into();
+        lock(&w.d.messages).push(m);
+        let pfp = peer_fp(&w);
+        let World { _tmp, d, me, .. } = w;
+        let my_fp = me.fingerprint().to_string();
+        let (env_tx, mut env_rx) = mpsc::channel::<String>(16);
+        let fake_relay = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let _ = ws
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(4010),
+                    reason: "upgrade_required".into(),
+                }))
+                .await;
+            while let Some(Ok(_)) = ws.next().await {}
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let challenge = json!({"type": "challenge", "relay_id": "test-relay", "nonce": b64_encode(&[7u8; 32])});
+            ws.send(Message::Text(challenge.to_string().into()))
+                .await
+                .unwrap();
+            let _auth = ws.next().await;
+            let ready = json!({"type": "ready", "fp": my_fp, "cert_exp": now_unix() + 30 * 86_400, "status": "unclaimed", "proto": ["pipe/v1"]});
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            while let Some(Ok(m)) = ws.next().await {
+                if let Message::Text(t) = m {
+                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                    if v["type"] == "env" {
+                        let _ = env_tx
+                            .send(v["to"].as_str().unwrap_or("").to_string())
+                            .await;
+                    }
+                }
+            }
+        });
+        let mut agent = lock(&d.agent).clone();
+        agent.service_url = format!("http://{addr}");
+        state::save_agent(&d.dir, &agent).unwrap();
+        *lock(&d.agent) = agent;
+        lock(&d.update).checked_at = now_unix();
+        let d = std::sync::Arc::new(d);
+        let (tx, rx) = mpsc::channel::<(Command, CommandReply)>(8);
+        *lock(&d.cmd_tx) = Some(tx.clone());
+        let daemon = tokio::spawn(run_forever(d.clone(), rx));
+        for _ in 0..100 {
+            if lock(&d.plan_hold).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(lock(&d.plan_hold).is_some(), "held");
+        // read under the hold
+        let (rtx, rrx) = oneshot::channel();
+        tx.send((
+            Command::Inbox {
+                wait: false,
+                peek: false,
+                session: None,
+                timeout_ms: None,
+                ids: None,
+            },
+            rtx,
+        ))
+        .await
+        .unwrap();
+        let read = rrx.await.unwrap();
+        assert!(
+            read["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "read-offline"),
+            "{read}"
+        );
+        // owed: the peer's message, not the daemon's own notice of the hold
+        let owed: Vec<String> = lock(&d.unsent_reads).iter().map(|m| m.id.clone()).collect();
+        assert_eq!(owed, ["read-offline"]);
+        // the relay takes the agent again: the receipt goes out on that connection
+        let (rtx, _rrx) = oneshot::channel();
+        tx.send((Command::Refresh, rtx)).await.unwrap();
+        let to = tokio::time::timeout(Duration::from_secs(10), env_rx.recv())
+            .await
+            .expect("an envelope reaches the relay")
+            .unwrap();
+        assert_eq!(to, pfp, "the read receipt, to the sender");
+        assert!(lock(&d.unsent_reads).is_empty());
+        assert!(
+            lock(&d.outbox).sent.values().any(|s| s.is_receipt),
+            "sent as a receipt"
+        );
+        daemon.abort();
+        fake_relay.abort();
+    }
+
     /// Close 4007 is a plan hold with the relay's reason, kept to the three words the protocol defines; while it
     /// holds, a command that needs the relay answers with that reason and the owner's sentence, and `refresh`
     /// ends the wait.
@@ -3061,6 +3170,47 @@ mod harness {
         }
     }
 
+    /// A contact proving itself on the network brings what waits for it forward to now, once a minute at most (a
+    /// message kept its five-minute backoff behind a contact that was back).
+    #[test]
+    fn a_contact_proven_on_the_network_gets_its_waiting_messages_at_once() {
+        let w = world();
+        let mut q = qitem(&w, [7; 16], "waiting");
+        q.local = true;
+        q.next_at = now_unix() + 300;
+        lock(&w.d.queue).push(q).unwrap();
+        let addr: std::net::SocketAddr = "100.64.0.9:47112".parse().unwrap();
+        let proof = vec![(peer_fp(&w), "peer".to_string(), String::new())];
+        crate::lan::note_peers(&w.d, addr, "tailnet", None, proof.clone(), true);
+        assert!(
+            lock(&w.d.queue).items[0].next_at <= now_unix(),
+            "brought forward"
+        );
+        // a second proof within the minute does not nudge again (no spin on a chatty network)
+        lock(&w.d.queue).items[0].next_at = now_unix() + 300;
+        crate::lan::note_peers(&w.d, addr, "tailnet", None, proof.clone(), true);
+        assert!(lock(&w.d.queue).items[0].next_at > now_unix());
+    }
+
+    /// A proof that finds nothing waiting does not spend the minute: the contact's next waiting message is brought
+    /// forward by its next proof.
+    #[test]
+    fn a_proof_with_nothing_waiting_does_not_hold_back_the_next_message() {
+        let w = world();
+        let addr: std::net::SocketAddr = "100.64.0.9:47112".parse().unwrap();
+        let proof = vec![(peer_fp(&w), "peer".to_string(), String::new())];
+        crate::lan::note_peers(&w.d, addr, "tailnet", None, proof.clone(), true);
+        let mut q = qitem(&w, [8; 16], "later");
+        q.local = true;
+        q.next_at = now_unix() + 300;
+        lock(&w.d.queue).push(q).unwrap();
+        crate::lan::note_peers(&w.d, addr, "tailnet", None, proof, true);
+        assert!(
+            lock(&w.d.queue).items[0].next_at <= now_unix(),
+            "brought forward"
+        );
+    }
+
     fn text_frame(w: &World, id: [u8; 16], ts: u64) -> String {
         let env = envelope::seal(
             &w.peer,
@@ -3707,8 +3857,11 @@ mod harness {
         *lock(&w.d.last_relay_answer) = Some(now_unix());
         let v = local_command(&w.d, &Command::Status);
         assert_eq!(v["connected"], true);
-        // 1 when the clock passes a full second in between
-        assert!(v["relay_answered_s_ago"].as_u64().is_some_and(|s| s <= 1));
+        // 0 or 1: the clock may pass a full second between the answer and the status
+        assert!(
+            v["relay_answered_s_ago"].as_u64().is_some_and(|s| s <= 1),
+            "{v}"
+        );
         *lock(&w.d.last_relay_answer) = Some(now_unix() - RELAY_SILENT_AFTER_S - 1);
         let v = local_command(&w.d, &Command::Status);
         assert_eq!(
@@ -4447,6 +4600,31 @@ mod harness {
         );
         set_hook(&w.d, Some("claude:b".into()), vec![], None, None);
         assert!(w.d.has_unpushed(), "the inbox moved: the hold ends");
+    }
+
+    /// Displacing a watcher keeps the other waiters in the order they parked: the consuming waiter that
+    /// parked first still takes the messages.
+    #[test]
+    fn displacing_one_watcher_keeps_the_others_in_arrival_order() {
+        let w = world();
+        set_hook(&w.d, Some("claude:old".into()), vec![], None, None);
+        let mut first = park(&w.d, false, None);
+        let mut watcher = park(&w.d, true, Some("old"));
+        let mut second = park(&w.d, false, None);
+        set_hook(&w.d, Some("claude:new".into()), vec![], None, None);
+        assert_eq!(watcher.try_recv().unwrap()["error"], "displaced");
+        lock(&w.d.messages).push(received("m1"));
+        let (taken, _) = w.d.wake_waiters();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            first.try_recv().unwrap()["messages"][0]["id"],
+            "m1",
+            "the first to park takes it"
+        );
+        assert!(second.try_recv().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     /// A wait parks at least a quarter second (a caller asking for 0 and calling again cannot spin) and at most
@@ -5692,6 +5870,27 @@ mod harness {
         fn send_json(&mut self, _v: Value) -> impl Future<Output = Result<(), LinkError>> + Send {
             std::future::ready(Err(LinkError::Wire("reset".into())))
         }
+    }
+
+    /// Owed read receipts whose sending fails stay owed: handed back, not dropped with the connection that failed.
+    #[tokio::test]
+    async fn owed_read_receipts_that_fail_to_go_out_stay_owed() {
+        let w = world();
+        let mut m = received("owed-1");
+        m.from_fp = peer_fp(&w);
+        let back =
+            crate::link::message_path::send_owed_read_receipts(&w.d, &mut BadWire, vec![m.clone()])
+                .await
+                .expect_err("the wire fails");
+        assert_eq!(
+            back.1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["owed-1"]
+        );
+        let mut sent: Vec<Value> = Vec::new();
+        crate::link::message_path::send_owed_read_receipts(&w.d, &mut sent, vec![m])
+            .await
+            .expect("a working wire takes it");
+        assert_eq!(sent.len(), 1, "one receipt envelope");
     }
 
     #[tokio::test]

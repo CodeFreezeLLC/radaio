@@ -552,6 +552,10 @@ pub(crate) struct Daemon {
     /// confirms (then they are read) or the hold ends (then they are plain unread again). In memory only: a
     /// restart makes them unread again, so nothing is lost.
     pub pushed: Mutex<HashMap<String, Pushed>>,
+    /// Messages read while no relay connection could carry their read receipts (the relay away, a plan hold, a
+    /// parked read woken outside the relay loop): sent on the next connection. In memory: a restart loses at most
+    /// these receipts, never a message.
+    pub unsent_reads: Mutex<Vec<Received>>,
     /// Received-message headers for cursor-based delivery (`events` command).
     pub ledger: Mutex<Ledger>,
     /// `events --wait` callers.
@@ -1285,6 +1289,7 @@ impl Daemon {
             outbox: Mutex::new(Outbox::default()),
             waiters: Mutex::new(Vec::new()),
             pushed: Mutex::new(HashMap::new()),
+            unsent_reads: Mutex::new(Vec::new()),
             ledger: Mutex::new(Ledger::new(now_unix())),
             event_waiters: Mutex::new(Vec::new()),
             relookup: Mutex::new(HashMap::new()),
@@ -2499,6 +2504,20 @@ impl Daemon {
         msgs
     }
 
+    /// These were read where no relay connection could carry the read receipts: owed to the next one (at most
+    /// `INBOX_MAX` kept; receipts are a courtesy, the oldest go first).
+    pub(crate) fn owe_read_receipts(&self, msgs: Vec<Received>) {
+        // a daemon's own notice has nobody to receipt to
+        let msgs: Vec<Received> = msgs.into_iter().filter(|m| !m.local).collect();
+        if msgs.is_empty() {
+            return;
+        }
+        let mut owed = lock(&self.unsent_reads);
+        owed.extend(msgs);
+        let over = owed.len().saturating_sub(crate::messages::INBOX_MAX);
+        owed.drain(..over);
+    }
+
     /// Take these messages (a push path's confirmation), in arrival order, and end their holds.
     pub(crate) fn take_ids(&self, ids: &[String]) -> Vec<Received> {
         let mut m = lock(&self.messages);
@@ -2592,7 +2611,7 @@ impl Daemon {
             .map(|m| {
                 let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
                 if let Some(h) = p.get(&m.id).filter(|h| h.until > now) {
-                    v["pushed"] = json!({"by": h.by, "at": h.at});
+                    v["pushed"] = json!({"by": h.by, "at": h.at, "until": h.until});
                 }
                 v
             })
@@ -2803,19 +2822,23 @@ impl Daemon {
     /// per contact. Returns how many messages were brought forward.
     pub(crate) fn queue_nudge(&self, from_fp: &str, now: u64) -> usize {
         {
-            let mut seen = lock(&self.presence_seen);
+            let seen = lock(&self.presence_seen);
             if seen
                 .get(from_fp)
                 .is_some_and(|t| now.saturating_sub(*t) < PRESENCE_MIN_INTERVAL_S)
             {
                 return 0;
             }
-            seen.insert(from_fp.to_string(), now);
         }
         let mut q = lock(&self.queue);
         let n = q.nudge(from_fp, now);
-        if n > 0 && !matches!(q.save(&self.dir), Ok(Outcome::Durable)) {
-            warn!(event = "queue", result = "store_unsure", op = "nudge");
+        if n > 0 {
+            // the minute counts from a nudge that brought something forward, not from one that found nothing (a
+            // contact's presence with nothing queued must not hold back its next waiting message)
+            lock(&self.presence_seen).insert(from_fp.to_string(), now);
+            if !matches!(q.save(&self.dir), Ok(Outcome::Durable)) {
+                warn!(event = "queue", result = "store_unsure", op = "nudge");
+            }
         }
         n
     }

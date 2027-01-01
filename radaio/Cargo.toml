@@ -24,7 +24,7 @@ path = "src/main.rs"
 [dependencies]
 # times the CLI prints, in the machine's own time zone (read from the system's zone files; no unsafe, no thread caveat)
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-radaio-core = { path = "../radaio-core", version = "0.4.2" }
+radaio-core = { path = "../radaio-core", version = "0.4.3" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

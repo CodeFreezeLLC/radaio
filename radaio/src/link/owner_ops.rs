@@ -87,7 +87,9 @@ impl Daemon {
             if self.fire_hook(&m, unread) {
                 self.claim_event(seq, "hook");
             }
-            let (_, watched) = self.wake_waiters();
+            let (taken, watched) = self.wake_waiters();
+            // a consuming wait woken here has no relay connection at hand: its receipts go with the next one
+            self.owe_read_receipts(taken);
             if watched {
                 self.claim_event(seq, "watcher");
             }

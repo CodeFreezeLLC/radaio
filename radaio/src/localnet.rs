@@ -51,6 +51,11 @@ pub(crate) struct Entry {
     pub sock: String,
     pub pid: u32,
     pub seen_at: u64,
+    /// The network addresses (port 47112) this daemon listens on, so another agent of this user finding the port
+    /// taken knows whether one of its own holds it (and forwards) or something else does. Absent from entries of
+    /// 0.4.2 and earlier (unknown); empty when it listens nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for Entry {
@@ -439,6 +444,7 @@ pub(crate) fn announce(d: &Daemon) -> anyhow::Result<()> {
         sock: sock_path(&dir, &fp).to_string_lossy().into_owned(),
         pid: std::process::id(),
         seen_at: now_unix(),
+        net: Some(lock(&d.net).bound.iter().map(ToString::to_string).collect()),
     };
     let tmp = dir.join(format!(".{fp}.json.tmp"));
     std::fs::write(&tmp, serde_json::to_vec(&entry)?)?;

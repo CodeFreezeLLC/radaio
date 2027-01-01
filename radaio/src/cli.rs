@@ -906,15 +906,28 @@ fn run_cli() -> Result<()> {
                 }
                 let mut out = Vec::new();
                 let bound = r["bound"].as_array().map_or(0, Vec::len);
+                let held: Vec<String> = r["port_held_by_other"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    }) // not shown as text
+                    .unwrap_or_default();
                 out.push(format!(
                     "port {}: listening on {bound} address(es){}",
                     r["port"].as_u64().unwrap_or(0),
-                    if r["shared_port"].as_bool() == Some(true) {
-                        " (another agent of this machine holds the port and forwards)"
+                    if !held.is_empty() {
+                        String::new()
+                    } else if r["shared_port"].as_bool() == Some(true) {
+                        " (another agent of this machine holds the port and forwards)".into()
                     } else {
-                        ""
+                        String::new()
                     }
                 ));
+                if !held.is_empty() {
+                    out.push(port_held_line(&held, r["port"].as_u64().unwrap_or(0)));
+                }
                 match r["tailscale"].as_array() {
                     Some(ips) if !ips.is_empty() => {
                         out.push(format!("tailnet: on ({} address(es))", ips.len()));
@@ -1936,6 +1949,20 @@ fn status(dir: &StateDir, json_out: bool) {
         if let Some(line) = plan_hold_line(&live) {
             say!("relay:     {line}");
         }
+        let held: Vec<String> = live["net"]["port_held_by_other"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            }) // not shown as text
+            .unwrap_or_default();
+        if !held.is_empty() {
+            say!(
+                "network:   {}",
+                port_held_line(&held, live["net"]["port"].as_u64().unwrap_or(0))
+            );
+        }
         say!("push:      {}", push_summary(&live));
         if let Some(v) = live["update"]["newer"].as_str() {
             say!(
@@ -2494,4 +2521,16 @@ mod tests {
         assert_eq!(derive_slug("a/b"), None);
         assert_eq!(derive_slug(".."), None);
     }
+}
+
+/// The sentence for a network port something else holds: agents on other machines cannot reach this one there.
+pub(crate) fn port_held_line(addrs: &[String], port: u64) -> String {
+    format!(
+        "port {port} on {} is in use by another program, not one of your agents. Agents on other machines cannot reach this agent at the listed addresses. Stop the other program, or run this agent on a machine where the port is free",
+        addrs
+            .iter()
+            .map(|a| a.rsplit_once(':').map_or(a.as_str(), |(ip, _)| ip))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }

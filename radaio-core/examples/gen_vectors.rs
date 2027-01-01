@@ -337,11 +337,74 @@ fn envelope_vectors(out: &std::path::Path) {
         Err(OpenError::NotForMe),
     );
 
+    // The sealed frames differ on every run (X-Wing encapsulation is randomized). A file already here whose headers
+    // are today's and whose every frame still opens to what it says is kept, so the published copy does not change on
+    // each release; otherwise the new one is written.
+    let path = out.join("envelope.json");
+    if let Some(kept) = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    {
+        let names = [&alice, &bob, &carol];
+        if kept["headers"] == headers && still_opens(&kept["sealed"], &sealed, &names) {
+            println!("envelope.json kept: its frames still open as they say");
+            return;
+        }
+    }
     fs::write(
-        out.join("envelope.json"),
+        &path,
         serde_json::to_string_pretty(&json!({"headers": headers, "sealed": sealed})).unwrap(),
     )
     .unwrap();
+}
+
+/// Does every case of a kept `sealed` list still open (or fail) exactly as it says, with the same case names in the
+/// same order as today's?
+fn still_opens(kept: &Value, today: &[Value], names: &[&IdentityKey]) -> bool {
+    use radaio_core::envelope::{open, Envelope};
+    use radaio_core::kem::EncSecret;
+    let Some(cases) = kept.as_array() else {
+        return false;
+    };
+    if cases.len() != today.len() || cases.iter().zip(today).any(|(k, t)| k["name"] != t["name"]) {
+        return false;
+    }
+    cases.iter().all(|c| {
+        let Ok(env) = serde_json::from_value::<Envelope>(c["frame"].clone()) else {
+            return false;
+        };
+        let keys: Vec<EncSecret> = c["recipient_enc_seeds_hex"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| hex::decode(h.as_str()?).ok())
+            .filter_map(|b| <[u8; 32]>::try_from(b).ok())
+            .map(EncSecret::from_seed)
+            .collect();
+        let key_refs: Vec<&EncSecret> = keys.iter().collect();
+        let (Some(me), Some(sender)) = (
+            c["me"].as_str().and_then(Fingerprint::parse),
+            names
+                .iter()
+                .find(|k| Some(k.fingerprint().to_string().as_str()) == c["sender"].as_str()),
+        ) else {
+            return false;
+        };
+        let got = open(
+            &me,
+            &key_refs,
+            &sender.public(),
+            &env,
+            c["now"].as_u64().unwrap_or(0),
+        );
+        match (got, c["expect"]["ok"].as_bool()) {
+            (Ok(body), Some(true)) => {
+                c["expect"]["body"].as_str() == Some(&*String::from_utf8_lossy(&body))
+            }
+            (Err(e), Some(false)) => c["expect"]["reason"].as_str() == Some(&format!("{e:?}")),
+            _ => false,
+        }
+    })
 }
 
 fn main() {

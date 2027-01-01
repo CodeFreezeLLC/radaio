@@ -366,8 +366,12 @@ pub(crate) async fn hold_for_plan(
                     *lock(&d.pending_relay) = Some((cmd, reply));
                     return;
                 }
-                if let Err((cmd, reply)) = inbox_or_events(d, cmd, reply) {
-                    let _ = reply.send(offline_command_async(d, cmd).await);
+                match inbox_or_events(d, cmd, reply) {
+                    // read with the relay away: the receipts go with the next connection
+                    Ok(taken) => d.owe_read_receipts(taken),
+                    Err((cmd, reply)) => {
+                        let _ = reply.send(offline_command_async(d, cmd).await);
+                    }
                 }
             }
         }
@@ -768,8 +772,12 @@ pub(crate) async fn serve_while<F: std::future::Future>(
             out = &mut fut => return out,
             _ = tick.tick() => offline_tick(d),
             Some((cmd, reply)) = cmds.recv() => {
-                if let Err((cmd, reply)) = inbox_or_events(d, cmd, reply) {
-                    let _ = reply.send(offline_command_async(d, cmd).await);
+                match inbox_or_events(d, cmd, reply) {
+                    // read with the relay away: the receipts go with the next connection
+                    Ok(taken) => d.owe_read_receipts(taken),
+                    Err((cmd, reply)) => {
+                        let _ = reply.send(offline_command_async(d, cmd).await);
+                    }
                 }
             }
         }
@@ -1018,6 +1026,20 @@ pub(crate) async fn steady(
     // the online nudge to our contacts, when one is due (claimed, and offline for a minute or more)
     if presence {
         send_presence(d, &mut sink).await;
+    }
+    // read receipts owed for what was read while no connection could carry them
+    let owed = std::mem::take(&mut *lock(&d.unsent_reads));
+    if !owed.is_empty() {
+        let count = owed.len();
+        match crate::link::message_path::send_owed_read_receipts(d, &mut sink, owed).await {
+            Ok(()) => info!(event = "receipts", result = "owed_sent", count),
+            // what did not go out stays owed for the next connection
+            Err((e, unsent)) => {
+                warn!(event = "receipts", result = %e, kept = unsent.len());
+                d.owe_read_receipts(unsent);
+                return Ended::Other(e.to_string());
+            }
+        }
     }
     // approvals the owner clicked while we were away: re-send what we ourselves sent, if the record says we did
     for id in approved {

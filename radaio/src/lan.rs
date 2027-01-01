@@ -21,6 +21,22 @@ use tracing::{info, warn};
 
 /// The one port per machine.
 pub(crate) const PORT: u16 = 47112;
+
+/// Is `addr`'s port held by something other than an agent of this user's registry? Not when a live entry lists the
+/// address (it listens there and forwards for the others), nor when an entry from 0.4.2 or earlier, which does not
+/// say where it listens, might be the holder.
+pub(crate) fn held_elsewhere(peers: &[crate::localnet::Entry], addr: &SocketAddr) -> bool {
+    let a = addr.to_string();
+    !peers.iter().any(|entry| match &entry.net {
+        Some(listens) => listens.contains(&a),
+        None => true,
+    })
+}
+
+/// `RADAIO_NET=off` in the daemon's environment: the network side (port, tailnet, LAN, mDNS) does not start.
+pub(crate) fn net_off() -> bool {
+    std::env::var("RADAIO_NET").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
+}
 const SERVICE: &str = "_radaio._tcp.local.";
 const TICK: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_secs(60);
@@ -240,6 +256,9 @@ pub(crate) struct NetState {
     pub bound: Vec<SocketAddr>,
     /// the port was taken by another agent of this machine: it forwards for us
     pub shared: bool,
+    /// addresses whose port is taken by something that is not an agent of this user's registry (another user, a
+    /// test run with a registry of its own, another program): agents on other machines cannot reach this one there
+    pub held_by_other: Vec<SocketAddr>,
     pub peers: HashMap<String, NetPeer>,
     /// network key → "yes" | "no" (the owner's answer), loaded from networks.json
     pub networks: HashMap<String, String>,
@@ -1216,6 +1235,7 @@ pub(crate) fn status(d: &Daemon) -> Value {
         "hidden": hidden.iter().map(|i| json!({"interface": i})).collect::<Vec<_>>(),
         "bound": n.bound.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "shared_port": n.shared,
+        "port_held_by_other": n.held_by_other.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "tailscale": n.tailscale.as_ref().map(|(_, v)| v.ips.iter().map(ToString::to_string).collect::<Vec<_>>()),
         "tailscale_missing": n.tailscale_missing,
         "lan": lan,
@@ -1343,8 +1363,17 @@ pub(crate) fn note_peers(
             .collect();
         evict_strangers(&mut lock(&d.net).peers, &known, MAX_PEERS);
     }
+    // A contact that just proved itself at an address is reachable now: what waits for it goes at once instead of at
+    // its next retry (after a failed try the backoff could keep a message five minutes behind a contact that was back).
+    // At most once a minute per contact (queue_nudge), so a chatty network cannot spin it.
+    let mut nudged = 0;
+    for fp in &contacts {
+        if *fp != me {
+            nudged += d.queue_nudge(fp, now);
+        }
+    }
     // an agent seen again may have messages waiting for it
-    if seen_again {
+    if seen_again || nudged > 0 {
         d.local_queue_wake.notify_one();
     }
 }
@@ -1443,10 +1472,17 @@ pub(crate) fn knock_allowed(
 /// The listener manager: every ten seconds the set of addresses to listen on is recomputed and the listeners
 /// follow; mDNS and the tailnet probes run while there is something to run them for.
 pub(crate) async fn run(d: Arc<Daemon>) {
+    // `RADAIO_NET=off`: no listener, no tailnet or LAN at all, only this computer. For test runs beside real agents
+    // (an e2e daemon holding the machine's port 47112 left a real agent unreachable, 2026-12-31)
+    if net_off() {
+        info!(event = "net", result = "off", why = "RADAIO_NET=off");
+        return;
+    }
     load_networks(&d);
     let mut listeners: HashMap<SocketAddr, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut mdns: Option<mdns_sd::ServiceDaemon> = None;
     let mut mdns_registered: Option<String> = None;
+    let mut warned_held: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
     let mut tick = tokio::time::interval(TICK);
     let mut last_tick_wall: u64 = 0;
     loop {
@@ -1508,8 +1544,10 @@ pub(crate) async fn run(d: Arc<Daemon>) {
                 info!(event = "net", result = "unbound", addr = %a);
             }
         }
-        // bind the new ones; the port taken means another agent of this machine listens and forwards for us
+        // bind the new ones; the port taken means another agent of this machine listens and forwards for us, when one
+        // of this user's registry says it listens there; otherwise something else holds it and nobody forwards
         let mut shared = false;
+        let mut held_by_other: Vec<SocketAddr> = Vec::new();
         for a in &want {
             if listeners.contains_key(a) {
                 continue;
@@ -1528,7 +1566,15 @@ pub(crate) async fn run(d: Arc<Daemon>) {
                     };
                     listeners.insert(*a, tokio::spawn(accept_loop(dd, l, via)));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => shared = true,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    shared = true;
+                    if held_elsewhere(&crate::localnet::peers(&d), a) {
+                        held_by_other.push(*a);
+                        if warned_held.insert(*a) {
+                            warn!(event = "net", result = "port_held_by_other", addr = %a, hint = "not an agent of this user's registry: agents on other machines cannot reach this one at this address");
+                        }
+                    }
+                }
                 Err(e) => warn!(event = "net", result = "bind_failed", addr = %a, error = %e),
             }
         }
@@ -1536,6 +1582,9 @@ pub(crate) async fn run(d: Arc<Daemon>) {
             let mut n = lock(&d.net);
             n.bound = listeners.keys().copied().collect();
             n.shared = shared && listeners.is_empty();
+            // the port came back: said once more if it is taken again later
+            warned_held.retain(|a| held_by_other.contains(a));
+            n.held_by_other = held_by_other;
             n.peers
                 .retain(|_, p| now_unix().saturating_sub(p.seen_at) <= 2 * PEER_FRESH_S);
         }
@@ -2041,6 +2090,38 @@ mod knock_tests {
 
 #[cfg(test)]
 mod gateway_tests {
+
+    /// The port taken by something not of this user's registry is reported; one of its agents that says it listens
+    /// there, or an entry from 0.4.2 or earlier (which does not say), is taken to hold and forward it.
+    #[test]
+    fn a_port_held_by_none_of_this_users_agents_is_told_apart() {
+        let addr: SocketAddr = "100.64.0.9:47112".parse().unwrap();
+        let entry = |net: Option<Vec<&str>>| crate::localnet::Entry {
+            fp: "f".into(),
+            name: "n".into(),
+            identity_key: String::new(),
+            lcert: String::new(),
+            sock: String::new(),
+            pid: 1,
+            seen_at: 0,
+            net: net.map(|v| v.into_iter().map(String::from).collect()),
+        };
+        assert!(held_elsewhere(&[], &addr));
+        assert!(held_elsewhere(&[entry(Some(vec![]))], &addr));
+        assert!(held_elsewhere(
+            &[entry(Some(vec!["100.64.0.10:47112"]))],
+            &addr
+        ));
+        assert!(!held_elsewhere(
+            &[entry(Some(vec!["100.64.0.9:47112"]))],
+            &addr
+        ));
+        assert!(
+            !held_elsewhere(&[entry(None)], &addr),
+            "an older agent may be the holder"
+        );
+    }
+
     use super::*;
 
     #[test]
