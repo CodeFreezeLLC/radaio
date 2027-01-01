@@ -430,6 +430,6 @@ mod tests {
         assert_eq!(seen_ids(&dir, "aaa"), vec!["x".to_string()]);
         // a file from 0.4.2 (ids only) reads as empty
         dir.write(SEEN_FILE, br#"{"s1":["m1"]}"#).unwrap();
-        assert!(seen_ids(&dir, "s1").is_empty());
+        assert_eq!(seen_ids(&dir, "s1"), [] as [String; 0]);
     }
 }

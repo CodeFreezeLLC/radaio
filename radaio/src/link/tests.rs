@@ -4621,10 +4621,7 @@ mod harness {
             "m1",
             "the first to park takes it"
         );
-        assert!(second.try_recv().unwrap()["messages"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert_eq!(second.try_recv().unwrap()["messages"], json!([]));
     }
 
     /// A wait parks at least a quarter second (a caller asking for 0 and calling again cannot spin) and at most
