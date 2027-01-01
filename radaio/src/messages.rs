@@ -487,6 +487,14 @@ impl Inbox {
     pub(crate) fn peek_all(&self) -> Vec<Received> {
         self.messages.iter().cloned().collect()
     }
+
+    /// Take only the messages with these ids (a push path confirming what it delivered), in arrival order.
+    pub(crate) fn take_ids(&mut self, ids: &[String]) -> Vec<Received> {
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            self.messages.drain(..).partition(|m| ids.contains(&m.id));
+        self.messages = kept.into_iter().collect();
+        taken
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

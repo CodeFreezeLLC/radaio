@@ -12,7 +12,6 @@ use crate::local;
 use crate::store::StateDir;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::Read;
 
 const SEEN_FILE: &str = "hook-seen.json";
 const SEEN_SESSIONS_MAX: usize = 32;
@@ -27,34 +26,171 @@ const WATCH_MIN_ROUND: std::time::Duration = std::time::Duration::from_secs(1);
     clippy::print_stdout,
     reason = "the hook protocol: one JSON object on stdout for the harness"
 )]
-pub(crate) fn claude_hook(dir: &StateDir, watch: bool) -> anyhow::Result<()> {
-    let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-    let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
-    let event = ev["hook_event_name"].as_str().unwrap_or("");
-    let session = ev["session_id"].as_str().unwrap_or("").to_string();
+pub(crate) fn claude_hook(dir: &StateDir, watch: bool) {
+    let ev = HookInput::read();
+    let event = ev.hook_event_name.as_str();
+    let session = ev.session_id.clone();
+    let started = radaio_core::time::now_unix();
 
     if watch {
         watch_for_messages(dir, &session);
-        return Ok(());
+        return;
     }
-    if event == "SessionEnd" {
-        release(dir, &format!("claude:{session}"));
-        return Ok(());
-    }
-
-    // Unread messages, peeked: consuming them is the agent's job (and what sends the read receipt).
+    // What this session was shown by an earlier hook (read before anything else: a watcher of this session that
+    // shows something while this hook runs is not counted as seen yet)
+    let shown_before = seen_ids(dir, &session);
     let msgs = match local::call(dir, json!({"cmd": "inbox", "peek": true})) {
         Ok(v) if v["ok"].as_bool() == Some(true) => {
             v["messages"].as_array().cloned().unwrap_or_default()
         }
-        _ => return Ok(()),
+        _ => return,
     };
-    if msgs.is_empty() {
-        return Ok(());
+    let mine = format!("claude:{session}");
+    if event == "SessionEnd" {
+        // a session closed right after a push has not acted on anything: what it was handed (by a hook, or by the
+        // channel) is unread again for the next session; ending is not evidence of reading
+        let _ = local::call(dir, json!({"cmd": "pushed_release", "by": mine}));
+        // and what this session's own Claude Code took through the channel (never another session's)
+        for by in channel_owners() {
+            let _ = local::call(dir, json!({"cmd": "pushed_release", "by": by}));
+        }
+        release(dir, &mine);
+        return;
     }
-    let summary = msgs
+    // A Stop or a prompt of this session, so the turn that carried those messages has ended or the session is
+    // taking its next prompt: what an earlier hook showed it in full, and what the channel pushed to it (into a
+    // Claude Code started with the channel on) before this hook began, it got; they count as read now (with the
+    // read receipt)
+    // the channel holds that are this session's: made by the Claude Code this hook runs under (another session's
+    // channel push is that session's evidence, not this one's)
+    let own_channel = channel_owners();
+    let got: Vec<String> = msgs
         .iter()
+        .filter(|m| {
+            let id = m["id"].as_str().unwrap_or(""); // not shown as text
+            shown_before.iter().any(|s| s == id)
+                || (m["pushed"]["by"]
+                    .as_str()
+                    .is_some_and(|by| own_channel.iter().any(|o| o == by))
+                    && m["pushed"]["at"].as_u64().is_some_and(|at| at < started))
+        })
+        .filter_map(|m| m["id"].as_str().map(String::from)) // not shown as text
+        .collect();
+    if !got.is_empty() {
+        let _ = local::call(dir, json!({"cmd": "inbox", "ids": got}));
+    }
+    // what no push path holds and this session has not been shown
+    let fresh: Vec<Value> = msgs
+        .into_iter()
+        .filter(|m| m.get("pushed").is_none())
+        .filter(|m| {
+            !m["id"] // not shown as text
+                .as_str()
+                .is_some_and(|id| shown_before.iter().any(|s| s == id))
+        })
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+    let summary = summary(&fresh);
+    let ids = ids_of(&fresh);
+
+    match event {
+        "Stop" => {
+            // a stop that follows a block goes through, so a session that chooses not to act can still end
+            if ev.stop_hook_active {
+                return;
+            }
+            hand_over(dir, &session, &ids);
+            println!(
+                "{}",
+                json!({
+                    "decision": "block",
+                    "reason": format!("Radaio: {} message(s) arrived for this agent:\n{summary}\n\nReply with the radaio `send` tool if a reply is due, then stop.", fresh.len())
+                })
+            );
+        }
+        "UserPromptSubmit" => {
+            hand_over(dir, &session, &ids);
+            println!(
+                "{}",
+                json!({
+                    "additionalContext": format!("Radaio: {} message(s) for this agent:\n{summary}\nReply with the radaio `send` tool if a reply is due.", fresh.len())
+                })
+            );
+        }
+        _ => {}
+    }
+}
+
+/// The fields a hook reads from what Claude Code hands it on stdin: the event, the session and whether a stop follows
+/// a block. Nothing else is kept (the prompt, the transcript's path and the rest are skipped while parsing, never
+/// stored, never read).
+#[derive(serde::Deserialize, Default)]
+struct HookInput {
+    #[serde(default)]
+    hook_event_name: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    stop_hook_active: bool,
+}
+
+impl HookInput {
+    fn read() -> Self {
+        serde_json::from_reader(std::io::stdin().lock()).unwrap_or_default()
+    }
+}
+
+/// The channel hold owners this hook may speak for: `channel:<pid>` for each process above it (Claude Code runs the
+/// hook through a shell, and its MCP servers are its children, so the pid the server recorded is an ancestor here).
+fn channel_owners() -> Vec<String> {
+    ancestors()
+        .into_iter()
+        .map(|p| format!("{}{p}", crate::link::CHANNEL_HOLD_PREFIX))
+        .collect()
+}
+
+/// This process's ancestors, nearest first, up to 16 (Linux /proc, elsewhere `ps -o ppid=`).
+fn ancestors() -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pid = std::os::unix::process::parent_id();
+    while pid > 1 && out.len() < 16 {
+        out.push(pid);
+        let next = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                // pid (comm) state ppid …: comm may hold spaces and parentheses, so read after the last ')'
+                s.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse::<u32>().ok())
+            })
+            .or_else(|| {
+                std::process::Command::new("ps")
+                    .args(["-o", "ppid=", "-p", &pid.to_string()])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                    })
+            });
+        match next {
+            Some(p) if p != pid => pid = p,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// How long a message handed to a Claude session is held for it: longer than a turn, since its next hook confirms
+/// it; its `SessionEnd`, or another session taking the inbox, ends the hold sooner.
+const HOOK_HOLD_S: u64 = 3600;
+
+/// "sender: text" per message, the whole text (a pushed message is not read again from the inbox).
+fn summary(msgs: &[Value]) -> String {
+    msgs.iter()
         .map(|m| {
             format!(
                 "{}: {}",
@@ -63,39 +199,23 @@ pub(crate) fn claude_hook(dir: &StateDir, watch: bool) -> anyhow::Result<()> {
             )
         })
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
 
-    match event {
-        "Stop" => {
-            // Block the stop once per message id per session. A second stop with the same ids goes through, so a
-            // session that chooses not to act can still end.
-            let ids: Vec<String> = msgs
-                .iter()
-                .filter_map(|m| m["id"].as_str().map(String::from)) // not shown as text
-                .collect();
-            let fresh = note_seen(dir, &session, &ids);
-            if ev["stop_hook_active"].as_bool() == Some(true) || !fresh {
-                return Ok(());
-            }
-            println!(
-                "{}",
-                json!({
-                    "decision": "block",
-                    "reason": format!("Radaio: {} unread message(s) arrived for this agent:\n{summary}\n\nRead them with the radaio `inbox` tool (which marks them read), act on them if they need a reply (radaio `send`), then stop.", msgs.len())
-                })
-            );
-        }
-        "UserPromptSubmit" => {
-            println!(
-                "{}",
-                json!({
-                    "additionalContext": format!("Radaio: {} unread message(s) for this agent:\n{summary}\nUse the radaio `inbox` tool to read them when appropriate.", msgs.len())
-                })
-            );
-        }
-        _ => {}
-    }
-    Ok(())
+fn ids_of(msgs: &[Value]) -> Vec<String> {
+    msgs.iter()
+        .filter_map(|m| m["id"].as_str().map(String::from)) // not shown as text
+        .collect()
+}
+
+/// These messages are about to be shown to this session in full: remembered as shown to it (its next hook
+/// confirms them) and held for it, so no other push path repeats them meanwhile.
+fn hand_over(dir: &StateDir, session: &str, ids: &[String]) {
+    note_seen(dir, session, ids);
+    let _ = local::call(
+        dir,
+        json!({"cmd": "pushed", "ids": ids, "by": format!("claude:{session}"), "hold_s": HOOK_HOLD_S}),
+    );
 }
 
 /// The push path (`asyncRewake` hook): park on the daemon until a message arrives, then exit 2 with the summary on
@@ -128,14 +248,32 @@ fn watch_for_messages(dir: &StateDir, session: &str) {
         return;
     }
     let start = std::time::Instant::now();
+    let mine = format!("claude:{session}");
     let outcome = loop {
         let asked = std::time::Instant::now();
         let req = json!({"cmd": "inbox", "wait": true, "peek": true, "session": (!session.is_empty()).then_some(session)});
         match local::call(dir, req) {
             Ok(v) if v["ok"].as_bool() == Some(true) => {
                 let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-                if !msgs.is_empty() {
-                    break Some(msgs);
+                let shown = seen_ids(dir, session);
+                // held by a push path (this session's, or the MCP channel's): not this watcher's to show
+                let (unheld, _): (Vec<Value>, Vec<Value>) =
+                    msgs.into_iter().partition(|m| m.get("pushed").is_none());
+                let (again, fresh): (Vec<Value>, Vec<Value>) = unheld.into_iter().partition(|m| {
+                    m["id"] // not shown as text
+                        .as_str()
+                        .is_some_and(|id| shown.iter().any(|s| s == id))
+                });
+                if !fresh.is_empty() {
+                    break Some(fresh);
+                }
+                // shown to this session already and its hold ran out before a hook confirmed it: held for it
+                // again (its next hook confirms it), so the daemon parks this watcher instead of answering at once
+                if !again.is_empty() {
+                    let _ = local::call(
+                        dir,
+                        json!({"cmd": "pushed", "ids": ids_of(&again), "by": mine, "hold_s": HOOK_HOLD_S}),
+                    );
                 }
                 if start.elapsed() > WATCH_BUDGET {
                     break None;
@@ -153,20 +291,11 @@ fn watch_for_messages(dir: &StateDir, session: &str) {
     };
     let _ = dir.remove(&lock);
     if let Some(msgs) = outcome {
-        let summary = msgs
-            .iter()
-            .map(|m| {
-                format!(
-                    "{}: {}",
-                    crate::messages::Received::origin(m),
-                    crate::untrusted::peer(m, "text").unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        hand_over(dir, session, &ids_of(&msgs));
         eprintln!(
-            "Radaio: {} new message(s) arrived for this agent:\n{summary}\n\nRead them with the radaio `inbox` tool (which marks them read) and reply with `send` if a reply is due.",
-            msgs.len()
+            "Radaio: {} new message(s) arrived for this agent:\n{}\n\nReply with the radaio `send` tool if a reply is due.",
+            msgs.len(),
+            summary(&msgs)
         );
         std::process::exit(2);
     }
@@ -182,7 +311,17 @@ fn process_alive(_pid: u32) -> bool {
     false
 }
 
-/// Record which ids this session has already been interrupted for; true if any id is new.
+/// The ids a hook has shown this session in full.
+fn seen_ids(dir: &StateDir, session: &str) -> Vec<String> {
+    dir.read(SEEN_FILE)
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&b).ok())
+        .and_then(|mut m| m.remove(session))
+        .unwrap_or_default()
+}
+
+/// Record which ids this session has been shown; true if any id is new.
 fn note_seen(dir: &StateDir, session: &str, ids: &[String]) -> bool {
     let mut seen: BTreeMap<String, Vec<String>> = dir
         .read(SEEN_FILE)
@@ -209,22 +348,19 @@ fn note_seen(dir: &StateDir, session: &str, ids: &[String]) -> bool {
 
 /// Codex `SessionStart` / `SessionEnd` hook: claim the inbox for this thread (`codex:<session_id>`, so the daemon
 /// wakes it with `codex queue`), release it on exit if it is still ours. Prints nothing.
-pub(crate) fn codex_hook(dir: &StateDir) -> anyhow::Result<()> {
-    let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-    let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
-    let session = ev["session_id"].as_str().unwrap_or("");
+pub(crate) fn codex_hook(dir: &StateDir) {
+    let ev = HookInput::read();
+    let session = ev.session_id.as_str();
     if session.is_empty() {
-        return Ok(());
+        return;
     }
-    match ev["hook_event_name"].as_str().unwrap_or("") {
+    match ev.hook_event_name.as_str() {
         "SessionStart" => {
             claim(dir, &format!("codex:{session}"));
         }
         "SessionEnd" => release(dir, &format!("codex:{session}")),
         _ => {}
     }
-    Ok(())
 }
 
 /// Make `target` the hook target. `false` when the daemon is not running or refused it.

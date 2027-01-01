@@ -59,15 +59,32 @@ pub(crate) async fn serve(
             let (r, mut w) = sock.into_split();
             let mut line = String::new();
             let mut reader = TokioBufReader::new(r).take(MAX_LINE as u64);
-            let resp = match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => return,
-                Ok(_) => handle_line(&line, &token, &tx).await,
+            if !matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
+                return;
+            }
+            // a caller that hangs up while its command is parked (a wait) stops waiting here: the reply channel is
+            // dropped with it, so the daemon sees the waiter as gone and never hands it (and loses) a message or an
+            // event, under single delivery the one the next live reader should get
+            let resp = tokio::select! {
+                resp = handle_line(&line, &token, &tx) => resp,
+                () = hung_up(&mut reader) => return,
             };
             let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             out.push('\n');
             let _ = w.write_all(out.as_bytes()).await;
             let _ = w.shutdown().await;
         });
+    }
+}
+
+/// Resolves when the caller closes its end (it sends nothing after its one line).
+async fn hung_up<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) {
+    let mut b = [0u8; 64];
+    loop {
+        match reader.read(&mut b).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
     }
 }
 
@@ -172,4 +189,46 @@ pub(crate) fn call(dir: &StateDir, mut req: Value) -> anyhow::Result<Value> {
     let mut resp = String::new();
     reader.read_line(&mut resp)?;
     Ok(serde_json::from_str(&resp)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A caller that hangs up while its command waits (a parked `events` or `inbox` wait) drops the reply channel,
+    /// so the daemon sees the waiter as gone: before 0.4.2 a closed MCP server's parked wait took the next event
+    /// under single delivery and the next session's channel never saw it.
+    #[tokio::test]
+    async fn a_caller_that_hangs_up_while_its_command_waits_drops_the_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::open(tmp.path().join("state")).unwrap();
+        let (tx, mut rx) = mpsc::channel::<(Command, CommandReply)>(4);
+        tokio::spawn(serve(dir.clone(), tx));
+        let info = loop {
+            if let Ok(Some(b)) = dir.read(CONTROL_FILE) {
+                break serde_json::from_slice::<ControlInfo>(&b).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", info.port))
+            .await
+            .unwrap();
+        let line = format!(
+            "{}\n",
+            json!({"cmd": "events", "wait": true, "timeout_ms": 10_000, "token": info.token})
+        );
+        sock.write_all(line.as_bytes()).await.unwrap();
+        let (_cmd, reply) = rx.recv().await.unwrap();
+        assert!(!reply.is_closed(), "the caller is still there");
+        drop(sock);
+        let mut closed = false;
+        for _ in 0..50 {
+            if reply.is_closed() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "the hang-up reaches the parked command's reply");
+    }
 }

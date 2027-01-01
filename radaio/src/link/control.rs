@@ -1,7 +1,7 @@
 //! The local control API handled inside the daemon: offline commands, hook target and secret, Codex wake.
 use super::{
-    json, lock, now_unix, Command, Daemon, Outcome, Sha256, Value, CLAUDE_PREFIX, CODEX_PREFIX,
-    RELAY_SILENT_AFTER_S,
+    json, lock, now_unix, Command, Daemon, Outcome, Sha256, Value, CHANNEL_HOLD_PREFIX,
+    CLAUDE_PREFIX, CODEX_PREFIX, RELAY_SILENT_AFTER_S,
 };
 
 pub(crate) fn local_command(d: &Daemon, cmd: &Command) -> Value {
@@ -58,17 +58,16 @@ pub(crate) fn local_command(d: &Daemon, cmd: &Command) -> Value {
                 "update": d.update_json(),
             })
         }
-        Command::Inbox { peek, .. } => {
-            let mut m = lock(&d.messages);
-            let msgs = if *peek {
-                m.peek_all()
-            } else {
-                let t = m.take_all();
-                let _ = m.save(&d.dir);
-                *lock(&d.wake_sent) = None;
-                t
-            };
-            json!({"ok": true, "messages": msgs})
+        Command::Inbox { ids: Some(ids), .. } => {
+            json!({"ok": true, "messages": d.take_ids(ids)})
+        }
+        Command::Inbox { peek: true, .. } => d.peek_listing(),
+        Command::Inbox { .. } => json!({"ok": true, "messages": d.take_messages()}),
+        Command::Pushed { ids, by, hold_s } => {
+            json!({"ok": true, "held": d.mark_pushed(ids, by, *hold_s)})
+        }
+        Command::PushedRelease { by } => {
+            json!({"ok": true, "released": d.release_pushed(|h| h.by == *by)})
         }
         Command::Contacts => {
             // two contacts under one handle: both are listed and flagged, since neither can be messaged by handle
@@ -206,8 +205,9 @@ pub(crate) fn set_hook(
     }
     // Persist first on a copy; the running state changes only once the file is durable, so what the daemon does
     // and what survives a restart never diverge.
-    let (saved, target) = {
+    let (saved, target, before) = {
         let mut a = lock(&d.agent);
+        let before = a.hook_url.clone();
         let mut next = a.clone();
         next.hook_url = url;
         next.hook_headers = if next.hook_url.is_some() {
@@ -224,7 +224,7 @@ pub(crate) fn set_hook(
         if matches!(saved, Ok(Outcome::Durable)) {
             *a = next;
         }
-        (saved, a.hook_url.clone())
+        (saved, a.hook_url.clone(), before)
     };
     match saved {
         Ok(Outcome::Durable) => {
@@ -235,6 +235,16 @@ pub(crate) fn set_hook(
             // The inbox changed hands: watchers of any session that no longer holds it go quiet, and a Codex
             // session claiming an inbox that already has unread messages is woken right away.
             d.displace_stale_watchers();
+            // what an earlier Claude session was handed and never confirmed is unread again for the new holder
+            // (that session is gone or displaced; its next hook would have confirmed)
+            // A session claiming again (its watcher does at every Stop) changes nothing; only a new holder ends the
+            // channel's holds, which belong to whichever Claude Code the channel reached (likely the earlier one:
+            // shown twice at worst, never not at all)
+            let moved = before != target;
+            d.release_pushed(|h| {
+                (h.by.starts_with(CLAUDE_PREFIX) && target.as_deref() != Some(h.by.as_str()))
+                    || (moved && h.by.starts_with(CHANNEL_HOLD_PREFIX))
+            });
             if let Some(thread) = target.as_deref().and_then(|u| u.strip_prefix(CODEX_PREFIX)) {
                 let latest = {
                     let m = lock(&d.messages);

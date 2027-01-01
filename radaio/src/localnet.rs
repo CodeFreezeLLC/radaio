@@ -2857,7 +2857,10 @@ pub(crate) async fn run_local_only(
     info!(event = "local_only", result = "running");
     loop {
         tokio::select! {
-            _ = second.tick() => d.expire_waiters(),
+            _ = second.tick() => {
+                d.expire_waiters();
+                d.expire_pushes();
+            }
             _ = tick.tick() => {
                 let _ = ensure_local_keys(&d);
                 if let Err(e) = announce(&d) { warn!(event = "local", result = %e); }

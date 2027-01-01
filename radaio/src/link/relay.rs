@@ -674,13 +674,24 @@ pub(crate) fn inbox_or_events(
     reply: CommandReply,
 ) -> Result<Vec<crate::messages::Received>, (Command, CommandReply)> {
     match cmd {
+        Command::Inbox { ids: Some(ids), .. } => {
+            let msgs = d.take_ids(&ids);
+            let _ = reply.send(json!({"ok": true, "messages": msgs}));
+            Ok(msgs)
+        }
         Command::Inbox {
             wait,
             peek,
             session,
             timeout_ms,
+            ids: None,
         } => {
-            let empty = lock(&d.messages).messages.is_empty();
+            // a session watcher waits for what no push path holds; every other reader for any unread message
+            let empty = if peek && session.is_some() {
+                !d.has_unpushed()
+            } else {
+                lock(&d.messages).messages.is_empty()
+            };
             if peek
                 && session
                     .as_deref()
@@ -703,15 +714,7 @@ pub(crate) fn inbox_or_events(
                 });
                 Ok(Vec::new())
             } else if peek {
-                let _ = reply.send(local_command(
-                    d,
-                    &Command::Inbox {
-                        wait,
-                        peek,
-                        session,
-                        timeout_ms,
-                    },
-                ));
+                let _ = reply.send(d.peek_listing());
                 Ok(Vec::new())
             } else {
                 let msgs = d.take_messages();
@@ -830,8 +833,9 @@ fn offline_tick(d: &Daemon) {
     }
     let _ = d.queue_expire(now_unix());
     let _ = d.sweep_contacts(now_unix());
-    // waits parked while the relay is away end on time
+    // waits parked while the relay is away end on time, and so do push holds
     d.expire_waiters();
+    d.expire_pushes();
 }
 
 pub(crate) fn offline_command(d: &Daemon, cmd: Command) -> Value {
@@ -839,6 +843,8 @@ pub(crate) fn offline_command(d: &Daemon, cmd: Command) -> Value {
         Command::Status
         | Command::Contacts
         | Command::Inbox { .. }
+        | Command::Pushed { .. }
+        | Command::PushedRelease { .. }
         | Command::Outbox
         | Command::OutboxCancel { .. }
         | Command::Events { .. }
@@ -1080,6 +1086,9 @@ pub(crate) async fn steady(
                             if let Err(e) = send_read_receipts(d, &mut sink, &msgs).await { return Ended::Other(e.to_string()); }
                         }
                     }
+                    cmd @ (Command::Pushed { .. } | Command::PushedRelease { .. }) => {
+                        let _ = reply.send(local_command(d, &cmd));
+                    }
                     Command::Outbox => { let _ = reply.send(d.outbox_listing()); }
                     Command::OutboxCancel { id } => { let _ = reply.send(d.cancel_queued(&id)); }
                     Command::Config { key, value } => { let _ = reply.send(d.set_config(&key, value.as_deref())); }
@@ -1294,6 +1303,7 @@ pub(crate) async fn steady(
                     Clock::Steady => {}
                 }
                 d.expire_waiters();
+                d.expire_pushes();
                 let now = now_unix();
                 let _ = d.queue_expire(now);
                 let _ = d.queue_give_up_unreceipted(now);

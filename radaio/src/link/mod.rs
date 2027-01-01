@@ -200,6 +200,21 @@ pub(crate) enum Command {
         /// How long a `wait` may park before answering empty (capped at [`INBOX_WAIT`]), so a caller with its own
         /// deadline (an MCP tool budget) gets its answer in time.
         timeout_ms: Option<u64>,
+        /// Take only these messages (a push path confirming that the session it handed them to got them): marked
+        /// read like any `inbox`, the rest stays unread.
+        ids: Option<Vec<String>>,
+    },
+    /// A push path handed the whole text of these unread messages to a session (`by`: `claude:<session>` or
+    /// `channel`): held for it for `hold_s` seconds, during which no other push path repeats them. The session
+    /// confirms with `inbox` + `ids`; a hold that ends unconfirmed leaves them unread, as if never pushed.
+    Pushed {
+        ids: Vec<String>,
+        by: String,
+        hold_s: u64,
+    },
+    /// The holds `by` made end now, unconfirmed (its session ended before it could confirm).
+    PushedRelease {
+        by: String,
     },
     /// Rotate the encryption key now: new cert, previous key kept until its cert would have expired, reconnect so
     /// the relay serves the new cert to lookups (the local half of a rekey).
@@ -328,7 +343,28 @@ impl Command {
                     .unwrap_or(false),
                 session: s("session"),
                 timeout_ms: v.get("timeout_ms").and_then(serde_json::Value::as_u64),
+                ids: v["ids"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|i| i.as_str().map(String::from))
+                        .collect()
+                }),
             }),
+            "pushed" => Some(Command::Pushed {
+                ids: v["ids"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|i| i.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                by: s("by")?,
+                hold_s: v["hold_s"]
+                    .as_u64()
+                    .unwrap_or(PUSH_HOLD_DEFAULT_S)
+                    .min(PUSH_HOLD_MAX_S),
+            }),
+            "pushed_release" => Some(Command::PushedRelease { by: s("by")? }),
             "rekey" => match s("to") {
                 Some(to) => Some(Command::RekeyPeer { to }),
                 None => Some(Command::Rekey),
@@ -512,6 +548,10 @@ pub(crate) struct Daemon {
     /// `radaio inbox --wait` callers parked until a message arrives or the wait expires; `peek` waiters are told
     /// without the inbox being consumed (hook watchers).
     pub waiters: Mutex<Vec<Waiter>>,
+    /// Unread messages whose whole text a push path handed to a session, by id: held for that session until it
+    /// confirms (then they are read) or the hold ends (then they are plain unread again). In memory only: a
+    /// restart makes them unread again, so nothing is lost.
+    pub pushed: Mutex<HashMap<String, Pushed>>,
     /// Received-message headers for cursor-based delivery (`events` command).
     pub ledger: Mutex<Ledger>,
     /// `events --wait` callers.
@@ -1166,6 +1206,9 @@ pub(crate) const CODEX_PREFIX: &str = "codex:";
 /// it names the one session whose parked watcher gets woken (latest registration wins; older watchers are told
 /// `displaced` and exit).
 pub(crate) const CLAUDE_PREFIX: &str = "claude:";
+/// A channel hold's owner: `channel:<pid of the Claude Code the notice went to>`. Its hooks run under that same
+/// process, so only they can confirm it.
+pub(crate) const CHANNEL_HOLD_PREFIX: &str = "channel:";
 
 /// A parked `events --wait` caller: (reply, deadline, position to read after, claiming push path, sender filter).
 pub(crate) type EventWaiter = (
@@ -1177,6 +1220,20 @@ pub(crate) type EventWaiter = (
 );
 
 /// A parked `inbox --wait` caller.
+/// How long a push hold lasts when the pusher names none, and the longest one may ask for.
+pub(crate) const PUSH_HOLD_DEFAULT_S: u64 = 90;
+pub(crate) const PUSH_HOLD_MAX_S: u64 = 3600;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Pushed {
+    /// The push path and session that holds it (`claude:<session>`, `channel`).
+    pub by: String,
+    /// When it was pushed (unix seconds): a confirmation covers only what was pushed before it began.
+    pub at: u64,
+    /// When the hold ends unconfirmed.
+    pub until: u64,
+}
+
 pub(crate) struct Waiter {
     pub reply: CommandReply,
     /// When to answer empty if nothing arrives.
@@ -1227,6 +1284,7 @@ impl Daemon {
             }),
             outbox: Mutex::new(Outbox::default()),
             waiters: Mutex::new(Vec::new()),
+            pushed: Mutex::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new(now_unix())),
             event_waiters: Mutex::new(Vec::new()),
             relookup: Mutex::new(HashMap::new()),
@@ -2380,8 +2438,9 @@ impl Daemon {
         // A push path took it only if a registered session watcher (the Claude hook) was parked; a plain peek-wait
         // (the MCP `wait_for_message` tool, which consumes afterwards if its caller is still there) is a pull.
         let watched = ws.iter().any(|w| w.peek && w.session.is_some());
-        let peeked = lock(&self.messages).peek_all();
-        let peek_listing = json!({"ok": true, "messages": peeked});
+        drop(ws);
+        let peek_listing = self.peek_listing();
+        let mut ws = lock(&self.waiters);
         let consuming = ws.iter().any(|w| !w.peek);
         let taken = if consuming {
             self.take_messages()
@@ -2434,8 +2493,137 @@ impl Daemon {
         let mut m = lock(&self.messages);
         let msgs = m.take_all();
         let _ = m.save(&self.dir);
+        drop(m);
+        lock(&self.pushed).clear();
         *lock(&self.wake_sent) = None;
         msgs
+    }
+
+    /// Take these messages (a push path's confirmation), in arrival order, and end their holds.
+    pub(crate) fn take_ids(&self, ids: &[String]) -> Vec<Received> {
+        let mut m = lock(&self.messages);
+        let msgs = m.take_ids(ids);
+        if !msgs.is_empty() {
+            let _ = m.save(&self.dir);
+        }
+        drop(m);
+        let mut p = lock(&self.pushed);
+        for id in ids {
+            p.remove(id);
+        }
+        msgs
+    }
+
+    fn unread_ids(&self) -> std::collections::HashSet<String> {
+        lock(&self.messages)
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    /// Hold these unread messages for push path `by` for `hold_s` seconds (see `Command::Pushed`); an id that is
+    /// no longer unread is skipped. The number held.
+    pub(crate) fn mark_pushed(&self, ids: &[String], by: &str, hold_s: u64) -> usize {
+        let now = now_unix();
+        let unread = self.unread_ids();
+        let mut p = lock(&self.pushed);
+        let mut n = 0;
+        for id in ids.iter().filter(|i| unread.contains(*i)) {
+            p.insert(
+                id.clone(),
+                Pushed {
+                    by: by.to_string(),
+                    at: now,
+                    until: now + hold_s,
+                },
+            );
+            n += 1;
+        }
+        n
+    }
+
+    /// End, unconfirmed, the holds `which` picks: those messages are plain unread again, and a session watcher
+    /// parked meanwhile is told. The number ended.
+    pub(crate) fn release_pushed(&self, which: impl Fn(&Pushed) -> bool) -> usize {
+        let n = {
+            let mut p = lock(&self.pushed);
+            let before = p.len();
+            p.retain(|_, h| !which(h));
+            before - p.len()
+        };
+        if n > 0 {
+            self.wake_session_watchers();
+        }
+        n
+    }
+
+    /// Holds whose time is up end unconfirmed (on the tick); holds on messages read meanwhile are forgotten.
+    pub(crate) fn expire_pushes(&self) {
+        let now = now_unix();
+        if lock(&self.pushed).is_empty() {
+            return;
+        }
+        let unread = self.unread_ids();
+        let mut ended = false;
+        lock(&self.pushed).retain(|id, h| {
+            if !unread.contains(id) {
+                return false;
+            }
+            if h.until <= now {
+                ended = true;
+                return false;
+            }
+            true
+        });
+        if ended {
+            self.wake_session_watchers();
+        }
+    }
+
+    /// The unread messages as a peek listing: a message a push path holds carries `pushed: {by, at}`, so a hook
+    /// can confirm what it handed to its own session and leave what another path holds alone.
+    pub(crate) fn peek_listing(&self) -> Value {
+        let msgs = lock(&self.messages).peek_all();
+        let p = lock(&self.pushed);
+        let now = now_unix();
+        let listed: Vec<Value> = msgs
+            .iter()
+            .map(|m| {
+                let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+                if let Some(h) = p.get(&m.id).filter(|h| h.until > now) {
+                    v["pushed"] = json!({"by": h.by, "at": h.at});
+                }
+                v
+            })
+            .collect();
+        json!({"ok": true, "messages": listed})
+    }
+
+    /// Whether an unread message is waiting that no push path holds (what a session watcher waits for).
+    pub(crate) fn has_unpushed(&self) -> bool {
+        let unread = self.unread_ids();
+        let p = lock(&self.pushed);
+        let now = now_unix();
+        unread
+            .iter()
+            .any(|id| p.get(id).is_none_or(|h| h.until <= now))
+    }
+
+    /// Session watchers (Claude hook) parked while every unread message was held elsewhere: told once one is not.
+    fn wake_session_watchers(&self) {
+        if !self.has_unpushed() {
+            return;
+        }
+        let listing = self.peek_listing();
+        let mut ws = lock(&self.waiters);
+        let (watchers, rest): (Vec<_>, Vec<_>) =
+            ws.drain(..).partition(|w| w.peek && w.session.is_some());
+        *ws = rest;
+        drop(ws);
+        for w in watchers {
+            let _ = w.reply.send(listing.clone());
+        }
     }
 
     fn outbox_listing(&self) -> Value {

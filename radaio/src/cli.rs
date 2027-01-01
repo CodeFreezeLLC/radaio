@@ -1135,8 +1135,8 @@ fn run_cli() -> Result<()> {
             }
         }
         Cmd::Mcp => mcp::serve(&dir),
-        Cmd::ClaudeHook { watch } => hooks::claude_hook(&dir, watch)?,
-        Cmd::CodexHook => hooks::codex_hook(&dir)?,
+        Cmd::ClaudeHook { watch } => hooks::claude_hook(&dir, watch),
+        Cmd::CodexHook => hooks::codex_hook(&dir),
         Cmd::Completions { shell } => {
             use clap::CommandFactory as _;
             let mut cmd = Cli::command();

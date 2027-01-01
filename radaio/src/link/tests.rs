@@ -47,7 +47,8 @@ mod link_tests {
                 wait: true,
                 session: None,
                 timeout_ms: None,
-                peek: false
+                peek: false,
+                ids: None
             })
         ));
         assert!(matches!(
@@ -2868,6 +2869,7 @@ mod harness {
                         peek: true,
                         session: Some("old".into()),
                         timeout_ms: Some(10_000),
+                        ids: None,
                     },
                     ack,
                 ))
@@ -3705,7 +3707,8 @@ mod harness {
         *lock(&w.d.last_relay_answer) = Some(now_unix());
         let v = local_command(&w.d, &Command::Status);
         assert_eq!(v["connected"], true);
-        assert_eq!(v["relay_answered_s_ago"], 0);
+        // 1 when the clock passes a full second in between
+        assert!(v["relay_answered_s_ago"].as_u64().is_some_and(|s| s <= 1));
         *lock(&w.d.last_relay_answer) = Some(now_unix() - RELAY_SILENT_AFTER_S - 1);
         let v = local_command(&w.d, &Command::Status);
         assert_eq!(
@@ -4375,6 +4378,77 @@ mod harness {
         );
     }
 
+    /// A message a push path handed to a session in full is held for it: listed with `pushed`, not offered to a
+    /// session watcher (which parks instead), and read only when confirmed (`inbox` with its id); a hold that runs
+    /// out, or is released (the session ended), leaves it plainly unread and tells a parked watcher.
+    #[test]
+    fn a_pushed_message_is_held_until_confirmed_or_its_hold_ends() {
+        let w = world();
+        lock(&w.d.messages).push(received("m1"));
+        assert!(w.d.has_unpushed());
+        assert_eq!(
+            w.d.mark_pushed(&["m1".into(), "gone".into()], "channel", 3600),
+            1
+        );
+        assert!(
+            !w.d.has_unpushed(),
+            "held: a session watcher has nothing to show"
+        );
+        let listing = w.d.peek_listing();
+        assert_eq!(listing["messages"][0]["pushed"]["by"], "channel");
+        // released (the session ended unconfirmed): plainly unread again, and a parked watcher is told
+        let mut watcher = park(&w.d, true, Some("s1"));
+        assert_eq!(w.d.release_pushed(|h| h.by == "channel"), 1);
+        assert!(w.d.has_unpushed());
+        let told = watcher.try_recv().expect("the watcher is told at once");
+        assert_eq!(told["messages"][0]["id"], "m1");
+        assert!(told["messages"][0].get("pushed").is_none());
+        // a hold that runs out does the same
+        w.d.mark_pushed(&["m1".into()], "claude:s1", 0);
+        w.d.expire_pushes();
+        assert!(w.d.has_unpushed());
+        // confirmed: read, and the hold is gone with it
+        w.d.mark_pushed(&["m1".into()], "channel", 3600);
+        let taken = w.d.take_ids(&["m1".into()]);
+        assert_eq!(taken.len(), 1);
+        assert!(lock(&w.d.messages).messages.is_empty());
+        assert!(lock(&w.d.pushed).is_empty());
+    }
+
+    /// Another Claude session taking the inbox ends what the earlier one was handed and never confirmed.
+    #[test]
+    fn a_new_claude_session_takes_over_what_the_old_one_never_confirmed() {
+        let w = world();
+        lock(&w.d.messages).push(received("m1"));
+        set_hook(&w.d, Some("claude:old".into()), vec![], None, None);
+        w.d.mark_pushed(&["m1".into()], "claude:old", 3600);
+        assert!(!w.d.has_unpushed());
+        set_hook(&w.d, Some("claude:old".into()), vec![], None, None);
+        assert!(
+            !w.d.has_unpushed(),
+            "the same session claiming again keeps its hold"
+        );
+        set_hook(&w.d, Some("claude:new".into()), vec![], None, None);
+        assert!(w.d.has_unpushed(), "the new session gets it");
+    }
+
+    /// A channel hold ends when the inbox moves to another session (shown there, twice at worst), and not when the
+    /// same session claims again (its watcher does at every Stop), which would show it to that session again.
+    #[test]
+    fn a_channel_hold_ends_when_the_inbox_moves_and_survives_the_same_session_claiming_again() {
+        let w = world();
+        lock(&w.d.messages).push(received("m1"));
+        set_hook(&w.d, Some("claude:a".into()), vec![], None, None);
+        w.d.mark_pushed(&["m1".into()], "channel:4242", 3600);
+        set_hook(&w.d, Some("claude:a".into()), vec![], None, None);
+        assert!(
+            !w.d.has_unpushed(),
+            "the same session claiming again keeps the hold"
+        );
+        set_hook(&w.d, Some("claude:b".into()), vec![], None, None);
+        assert!(w.d.has_unpushed(), "the inbox moved: the hold ends");
+    }
+
     /// A wait parks at least a quarter second (a caller asking for 0 and calling again cannot spin) and at most
     /// `INBOX_WAIT`, well inside the control socket's 25 s read timeout (a longer park would cut the caller off).
     #[test]
@@ -4409,6 +4483,7 @@ mod harness {
             peek: true,
             session: None,
             timeout_ms: Some(1200),
+            ids: None,
         });
         let events = ask(Command::Events {
             since: None,
@@ -4438,6 +4513,7 @@ mod harness {
             peek: true,
             session: None,
             timeout_ms: Some(10_000),
+            ids: None,
         });
         let events = ask(Command::Events {
             since: None,
@@ -4870,6 +4946,16 @@ mod harness {
         for id in ["m1", "m2", "m3"] {
             lock(&d.messages).messages.push_back(received(id));
             d.fire_hook(&received(id), 1);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // the first try of m1 on a loaded machine can take longer than the 300 ms above: wait for it, up to 5 s
+        for _ in 0..50 {
+            if lock(&d.hook_pending)
+                .get("m1")
+                .is_some_and(|o| o.attempts >= 1)
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         {

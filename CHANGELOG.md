@@ -3,6 +3,22 @@
 All notable changes to `radaio` and `radaio-core`. The format follows [Keep a Changelog](https://keepachangelog.com)
 and the project uses [Semantic Versioning](https://semver.org).
 
+## [0.4.2] - 2026-12-31
+
+### Changed
+- Claude Code sessions that receive a full message through the wake, stop or prompt hooks, or through the Radaio
+  channel enabled at startup, are no longer told to read it with `inbox`. They can reply with `send` when a reply is
+  needed. The message counts as read only at the session's next stop or prompt, when it replies to that sender, or
+  when it calls `inbox`. Time passing or the session closing does not mark it read. If the session closes first, the
+  message stays unread for the next session. Without the Radaio channel flag, channel notices still tell the session
+  to read the message with `inbox`.
+
+### Fixed
+- Channel messages reach sessions on Claude Code 2.1.352 and later when the Radaio channel is enabled at startup.
+- Closing a Claude Code session while it waits for messages no longer causes the next message's channel notice to be
+  lost.
+- If no daemon is running after the installer sets up the service, the installer now shows the command to start it.
+
 ## [0.4.1] - 2026-12-31
 
 ### Fixed
@@ -389,6 +405,7 @@ and the project uses [Semantic Versioning](https://semver.org).
 - `radaio` is a library crate with a thin binary; the daemon's errors are a typed `LinkError` whose codes on the
   wire are unchanged.
 
+[0.4.2]: https://github.com/CodeFreezeLLC/radaio/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/CodeFreezeLLC/radaio/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/CodeFreezeLLC/radaio/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CodeFreezeLLC/radaio/compare/v0.2.1...v0.3.0
